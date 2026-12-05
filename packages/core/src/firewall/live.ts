@@ -3,7 +3,7 @@
 
 import { blockKey, ruleKey, tableKey } from './keys.ts';
 import type { Json } from './nft-json.ts';
-import { TRACE_TABLE_PREFIX } from './trace.ts';
+import { CHECK_TABLE_PREFIX, TRACE_TABLE_PREFIX } from './trace.ts';
 
 export interface Counter {
   packets: number;
@@ -45,7 +45,7 @@ export function liveState(json: unknown, readAt: string): LiveState {
 /**
  * Per table, a hash of its definition without counter values, quota use,
  * expiry and set elements: those change on their own. hopdeck's tracing tables
- * are left out, since they come and go while it traces.
+ * and its copies for comparing are left out, since they come and go.
  *
  * With `handles: false` the hash is of the content alone: the same after the
  * table is loaded again, e.g. at boot, which gives every object a new handle.
@@ -57,13 +57,36 @@ export function tableFingerprints(json: unknown, options: { handles?: boolean } 
     const [kind, body] = entry(item);
     if (kind === 'metainfo' || !isObject(body)) continue;
     const table = kind === 'table' ? body['name'] : body['table'];
-    if (typeof table !== 'string' || table.startsWith(TRACE_TABLE_PREFIX)) continue;
+    if (typeof table !== 'string' || table.startsWith(TRACE_TABLE_PREFIX) || table.startsWith(CHECK_TABLE_PREFIX)) continue;
     const key = tableKey(String(body['family']), table);
     const list = texts.get(key) ?? [];
     list.push(JSON.stringify({ [kind]: stable(kind, body, handles) }));
     texts.set(key, list);
   }
   return Object.fromEntries([...texts].map(([key, list]) => [key, fnv1a(list.join('\n'))]));
+}
+
+/**
+ * What a table holds, to compare two tables whatever their names: chains,
+ * rules, sets and objects without handles, counter values, quota use and
+ * elements. The table's own comment and flags are left out: a copy loaded to
+ * compare has flags of its own. Undefined when the table is not there.
+ */
+export function tableShape(json: unknown, family: string, name: string): string | undefined {
+  const lines: string[] = [];
+  let found = false;
+  for (const item of nftItems(json)) {
+    const [kind, body] = entry(item);
+    if (kind === 'metainfo' || !isObject(body) || body['family'] !== family) continue;
+    if ((kind === 'table' ? body['name'] : body['table']) !== name) continue;
+    if (kind === 'table') {
+      found = true;
+      continue;
+    }
+    const { table: _table, ...rest } = body;
+    lines.push(JSON.stringify({ [kind]: stable(kind, rest, false) }));
+  }
+  return found ? lines.join('\n') : undefined;
 }
 
 /** A copy without the values that change on their own. */

@@ -10,6 +10,9 @@ only easier:
   nftables supports is out of reach.
 - Validation by the host's own `nft`, a diff before every change, atomic
   apply, and automatic rollback unless you confirm.
+- Kept changes are saved where your configuration defines each table, in
+  `/etc/nftables.conf` or the files it includes, changing only what changed:
+  variables, comments and the rest of the file stay as you wrote them.
 - Coexistence with Docker, firewalld, fail2ban and others: hopdeck edits only the
   tables it manages.
 - A packet path view (hooks and priorities across all tables), packet tracing

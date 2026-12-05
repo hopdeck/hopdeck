@@ -36,7 +36,7 @@ export type HostErrorCode =
   | 'rollback-unavailable'
   | 'deployment-state'
   | 'persistence-unavailable'
-  | 'include-rejected'
+  | 'boot-config-rejected'
   | 'invalid-filter'
   | 'trace-unavailable'
   | 'platform-read-only'
@@ -251,19 +251,66 @@ export interface DeploymentView {
   manualOverride: boolean;
   /** The history version this change puts back. */
   restoredFrom?: number;
+  /** How the change will be saved for boot once it is kept; shown before applying. */
+  persist?: PersistPlan;
   /** What was saved for boot once the change was kept. */
   persisted?: PersistResult;
   /** The history version the kept change became, or why it did not. */
   recorded?: { version?: number; problem?: { code: HostErrorCode | 'unknown'; detail: string } };
 }
 
-/** Saving kept changes for boot; see docs/ARCHITECTURE.md, "Persisting". */
+/**
+ * How a kept change gets into the files nft loads at boot: each table where a
+ * file defines it, the rest of the file as it was written. See
+ * docs/ARCHITECTURE.md, "Persisting".
+ */
+export interface PersistPlan {
+  /** The file loaded at boot, e.g. /etc/nftables.conf; undefined when none was found. */
+  mainConfig: string | undefined;
+  tables: PersistPlanTable[];
+  /** Why nothing can be saved on this host. */
+  problem?: { code: HostErrorCode; detail: string };
+}
+
+export interface PersistPlanTable {
+  family: Family;
+  name: string;
+  /**
+   * in-place: changed where a file defines it, only what changed; whole: its
+   * block replaced by the table as nft lists it; new-file: a file of its own
+   * in a directory the configuration includes; append: added to the end of
+   * the main file; remove: its block taken out; none: nothing to write.
+   */
+  how: 'in-place' | 'whole' | 'new-file' | 'append' | 'remove' | 'none';
+  file?: string;
+  /** The file before and after, unchanged runs to be folded. */
+  diff: DiffLine[];
+  /**
+   * The table cannot be changed in place, so the user decides: write it
+   * whole (`diff` shows that), or leave the files as they are. differs: the
+   * file's table is not the live one (`differences` shows how); not-in-place:
+   * hopdeck could not change it in place (`detail` says why).
+   */
+  choice?: { reason: 'differs' | 'not-in-place'; detail: string; differences?: DiffLine[] };
+  /** Changed through Manual override and not managed by hopdeck: its owner decides what loads at boot. */
+  notManaged?: boolean;
+  /** Why it cannot be saved at all. */
+  problem?: { code: HostErrorCode; detail: string };
+}
+
+/** What the user decided for the tables of a plan with a choice, by "family name": write them whole, or not. */
+export type PersistChoices = Record<string, 'whole' | 'skip'>;
+
+/** What saving a kept change for boot did. */
 export interface PersistResult {
   /** Files written or removed. */
   written: string[];
   removed: string[];
-  /** Tables changed through Manual override that hopdeck does not manage, hence not saved. */
+  /** Tables left out of the files, as the user chose, or as not managed. */
+  skipped: string[];
   notManaged: string[];
+  /** Where a dated copy of each file as it was is kept. */
+  backups?: string[];
   /** Why nothing (or not everything) could be saved. */
   problem?: { code: HostErrorCode; detail: string };
 }
@@ -271,11 +318,15 @@ export interface PersistResult {
 export interface PersistedTable {
   family: Family;
   name: string;
-  file: string;
-  /** saved: the file matches the live table; differs or missing: a reboot would load something else; orphaned: a file without a managed live table. */
-  state: 'saved' | 'differs' | 'missing' | 'orphaned';
-  /** The main configuration defines the table too; hopdeck's file replaces that definition at boot. */
-  alsoInMainConfig: boolean;
+  /** The file that defines it, and the line its block starts on. */
+  file?: string;
+  line?: number;
+  /**
+   * saved: the file defines it as it is live; differs: as something else;
+   * missing: no file defines it; unclear: hopdeck cannot tell, `detail` says why.
+   */
+  state: 'saved' | 'differs' | 'missing' | 'unclear';
+  detail?: string;
 }
 
 /** Whether what hopdeck manages on a host survives a reboot. */
@@ -286,12 +337,9 @@ export interface PersistenceStatus {
   source: 'service' | 'guess' | 'none';
   /** Whether the nftables service starts at boot; undefined without systemd or without the service. */
   serviceEnabled: boolean | undefined;
-  /** Where hopdeck keeps a file per managed table, e.g. /etc/hopdeck/firewall. */
-  directory: string;
-  /** The main configuration includes the files in `directory`. */
-  includePresent: boolean;
-  /** The exact line hopdeck adds, to show before asking. */
-  includeLine: string;
+  /** Where a table the files do not define yet goes: a file in this directory, which the configuration includes; else the end of `mainConfig`. */
+  newTables: { kind: 'directory'; directory: string } | { kind: 'main' } | undefined;
+  /** The managed tables. */
   tables: PersistedTable[];
   /** Why hopdeck cannot save anything on this host. */
   problem?: { code: HostErrorCode; detail: string };

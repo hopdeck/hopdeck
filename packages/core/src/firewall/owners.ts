@@ -5,7 +5,7 @@ import { tableKey } from './keys.ts';
 import type { Listing } from './listing.ts';
 import type { Json } from './nft-json.ts';
 import type { TableNode } from './ruleset.ts';
-import { TRACE_TABLE_PREFIX } from './trace.ts';
+import { CHECK_TABLE_PREFIX, TRACE_TABLE_PREFIX } from './trace.ts';
 
 export type KnownTool =
   | 'crowdsec'
@@ -18,6 +18,7 @@ export type KnownTool =
   | 'lxd'
   | 'nixos'
   | 'hopdeck-trace'
+  | 'hopdeck-check'
   | 'openwrt'
   | 'podman'
   | 'tailscale'
@@ -82,6 +83,8 @@ export function tableOwner(node: TableNode, listing?: Listing): TableOwner {
   }
   // hopdeck's own temporary table while it traces packets.
   if (family === 'inet' && name.startsWith(TRACE_TABLE_PREFIX)) return { kind: 'tool', tool: 'hopdeck-trace', evidence: 'table-name' };
+  // A dormant copy hopdeck loads for a moment to compare a file's table with the live one.
+  if (name.startsWith(CHECK_TABLE_PREFIX)) return { kind: 'tool', tool: 'hopdeck-check', evidence: 'table-name' };
   const tool = TABLE_NAMES.get(name);
   if (tool !== undefined) return { kind: 'tool', tool, evidence: 'table-name' };
   return { kind: 'unknown' };

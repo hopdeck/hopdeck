@@ -15,6 +15,7 @@ const TOOL_NAMES: Record<KnownTool, string> = {
   lxd: 'LXD',
   nixos: 'NixOS',
   'hopdeck-trace': 'hopdeck (nftrace)',
+  'hopdeck-check': 'hopdeck (comparing a file)',
   openwrt: 'OpenWrt firewall4',
   podman: 'Podman',
   tailscale: 'Tailscale',

@@ -25,7 +25,9 @@ import type {
   KeyUse,
   PacketLogView,
   PersistenceStatus,
+  PersistChoices,
   PersistResult,
+  Family,
   RulesetSnapshot,
   SshKeysView,
   TableChange,
@@ -46,7 +48,7 @@ import { readPacketLog } from '../firewall/packet-log.ts';
 import { enableForwarding, readNetwork, readRoute } from './network.ts';
 import { collectFacts } from './facts.ts';
 import { HostKeys } from './host-keys.ts';
-import { addInclude, enableService, persistenceStatus, persistTables, saveAll, type PersistTarget } from '../firewall/persist.ts';
+import { enableService, persistChange, persistenceStatus, planPersist, saveTable, type PersistTarget } from '../firewall/persist.ts';
 import { LocalExecutor } from './local.ts';
 import { detectPrivilege, runNft, type NftAccess } from './privilege.ts';
 import { isValidDestination, SshExecutor } from './ssh.ts';
@@ -139,7 +141,14 @@ export class HostManager {
     this.#deployments = new Deployments({
       ...(options.rollbackSeconds !== undefined && { seconds: options.rollbackSeconds }),
       log: (entry) => this.#logChange(entry),
-      afterConfirm: (view) => persistTables(this.#persistTarget(entryOf(view.hostId)), view.tables),
+      // The sandbox is gone when hopdeck stops: there is no boot to save for.
+      planPersist: async (target, inputs) => (target.kind === 'sandbox' ? undefined : planPersist(this.#persistTarget(entryOf(target.hostId)), inputs)),
+      afterConfirm: async (view, deployTarget, persist) => {
+        if (deployTarget.kind === 'sandbox') return undefined;
+        const target = this.#persistTarget(entryOf(view.hostId));
+        if (persist.basis === undefined) return { written: [], removed: [], skipped: [], notManaged: [], problem: view.persist?.problem ?? { code: 'persistence-unavailable', detail: 'saving was not planned' } };
+        return persistChange(target, persist.inputs, persist.basis, persist.choices);
+      },
       record: (view) => this.#history.record(this.#historyTarget(entryOf(view.hostId)), view),
     });
     this.#uci = new UciPlans({
@@ -278,7 +287,7 @@ export class HostManager {
     return this.#deployments.prepare(target, changes, options);
   }
 
-  async deployment(id: string, action: 'get' | 'apply' | 'confirm' | 'rollback' | 'discard'): Promise<DeploymentView | undefined> {
+  async deployment(id: string, action: 'get' | 'apply' | 'confirm' | 'rollback' | 'discard', choices: PersistChoices = {}): Promise<DeploymentView | undefined> {
     const hostId = this.#deployments.hostOf(id);
     const entry = hostId === undefined ? undefined : this.#entries.get(hostId);
     if (entry === undefined) return undefined;
@@ -289,7 +298,7 @@ export class HostManager {
       case 'apply':
         return this.#deployments.apply(id, target);
       case 'confirm':
-        return this.#deployments.confirm(id, target);
+        return this.#deployments.confirm(id, target, choices);
       case 'rollback':
         return this.#deployments.rollback(id, target);
       case 'discard': {
@@ -413,14 +422,13 @@ export class HostManager {
     return entry === undefined ? undefined : persistenceStatus(this.#persistTarget(entry));
   }
 
-  /** save: write every managed table; include: add the include line (the user agreed); service: enable nftables.service. */
-  async persist(id: string, action: 'save' | 'include' | 'service'): Promise<{ status: PersistenceStatus; result?: PersistResult } | undefined> {
+  /** save: write one table into the files as it is live; service: enable nftables.service. */
+  async persist(id: string, action: 'save' | 'service', table?: { family: Family; name: string }): Promise<{ status: PersistenceStatus; result?: PersistResult } | undefined> {
     const entry = this.#entries.get(id);
     if (entry === undefined) return undefined;
     const target = this.#persistTarget(entry);
     let result: PersistResult | undefined;
-    if (action === 'save') result = await saveAll(target);
-    else if (action === 'include') await addInclude(target);
+    if (action === 'save' && table !== undefined) result = await saveTable(target, table.family, table.name);
     else await enableService(target);
     return { status: await persistenceStatus(target), ...(result && { result }) };
   }

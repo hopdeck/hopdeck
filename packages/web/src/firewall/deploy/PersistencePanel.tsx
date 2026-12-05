@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import type { PersistedTable, PersistenceStatus } from '@hopdeck/core';
+import type { PersistedTable, PersistenceStatus, PersistResult } from '@hopdeck/core';
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api.ts';
 import { Callout } from '../../components/Callout.tsx';
@@ -15,13 +15,12 @@ const STATES: Record<PersistedTable['state'], MessageKey> = {
   saved: 'persist.state.saved',
   differs: 'persist.state.differs',
   missing: 'persist.state.missing',
-  orphaned: 'persist.state.orphaned',
+  unclear: 'persist.state.unclear',
 };
 
 /**
- * What survives a reboot: the managed tables saved in hopdeck's directory on
- * the host, whether the boot configuration loads them, and whether anything
- * loads it at all.
+ * What survives a reboot: where the files nft loads at boot define each
+ * managed table, and whether they define it as it is live.
  * `version` changes whenever the ruleset was read again.
  */
 export function PersistencePanel({ hostId, version }: { hostId: string; version: unknown }) {
@@ -29,6 +28,7 @@ export function PersistencePanel({ hostId, version }: { hostId: string; version:
   const [status, setStatus] = useState<PersistenceStatus>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ErrorInfo>();
+  const [result, setResult] = useState<PersistResult>();
   const path = `/hosts/${encodeURIComponent(hostId)}/persistence`;
 
   const load = useCallback(async () => {
@@ -44,11 +44,14 @@ export function PersistencePanel({ hostId, version }: { hostId: string; version:
     void load();
   }, [load, version]);
 
-  async function act(action: 'save' | 'include' | 'service') {
+  async function act(action: 'save' | 'service', table?: PersistedTable) {
     setBusy(true);
     setError(undefined);
+    setResult(undefined);
     try {
-      setStatus((await api.post<{ persistence: PersistenceStatus }>(`${path}/${action}`)).persistence);
+      const done = await api.post<{ persistence: PersistenceStatus; result?: PersistResult }>(`${path}/${action}`, table && { family: table.family, name: table.name });
+      setStatus(done.persistence);
+      setResult(done.result);
     } catch (caught) {
       setError(toErrorInfo(caught));
     } finally {
@@ -58,11 +61,12 @@ export function PersistencePanel({ hostId, version }: { hostId: string; version:
 
   if (error !== undefined && status === undefined) return <ErrorCallout error={error} />;
   // Nothing managed, nothing to keep across a reboot.
-  if (status === undefined || status.tables.length === 0) return null;
+  if (status === undefined || (status.tables.length === 0 && status.problem === undefined)) return null;
 
   const file = status.mainConfig ?? '';
   const unsaved = status.tables.some((table) => table.state !== 'saved');
-  const allGood = status.problem === undefined && status.includePresent && status.serviceEnabled !== false && !unsaved;
+  const allGood = status.problem === undefined && status.serviceEnabled !== false && !unsaved;
+  const newTables = status.newTables?.kind === 'directory' ? t('persist.newTables.directory', { directory: status.newTables.directory }) : t('persist.newTables.main', { file });
 
   return (
     <section className={`card ${styles.panel}`}>
@@ -77,23 +81,11 @@ export function PersistencePanel({ hostId, version }: { hostId: string; version:
         </Callout>
       )}
 
-      {status.problem === undefined && status.mainConfig === undefined && (
-        <Callout tone="warn" icon={<AlertIcon />} title={t('persist.noConfig')} />
-      )}
-
-      {status.problem === undefined && status.mainConfig !== undefined && !status.includePresent && (
-        <Callout tone="warn" icon={<AlertIcon />} title={t('persist.noInclude.title')}>
-          <p>{t('persist.noInclude', { file, directory: status.directory })}</p>
-          <pre className="details">{status.includeLine}</pre>
-          <p>{t('persist.noInclude.safety')}</p>
-          {status.source === 'guess' && <p>{t('persist.guess')}</p>}
-          <div>
-            <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void act('include')}>
-              {busy && <span className="spinner" aria-hidden="true" />}
-              {t('persist.addInclude', { file })}
-            </button>
-          </div>
-        </Callout>
+      {status.problem === undefined && (
+        <p className={styles.intro}>
+          {t('persist.where', { file })} {newTables}
+          {status.source === 'guess' && ` ${t('persist.guess')}`}
+        </p>
       )}
 
       {status.serviceEnabled === false && (
@@ -109,25 +101,40 @@ export function PersistencePanel({ hostId, version }: { hostId: string; version:
 
       <ul className={styles.tables}>
         {status.tables.map((table) => (
-          <li key={table.file} className={styles.table}>
+          <li key={`${table.family} ${table.name}`} className={styles.table}>
             <span className={`${styles.state} ${table.state === 'saved' ? styles.stateOk : styles.stateWarn}`}>{t(STATES[table.state])}</span>
             <span className="mono">
               {table.family} {table.name}
             </span>
-            <span className={styles.file}>{table.file}</span>
-            {table.alsoInMainConfig && <span className={styles.note}>{t('persist.alsoInMain', { file })}</span>}
+            {table.file !== undefined && <span className={styles.file}>{table.line === undefined ? table.file : `${table.file}:${table.line}`}</span>}
+            {(table.state === 'differs' || table.state === 'missing') && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy}
+                onClick={() => {
+                  const where = table.file ?? (status.newTables?.kind === 'directory' ? status.newTables.directory : file);
+                  if (window.confirm(t(table.state === 'differs' ? 'persist.saveConfirm.differs' : 'persist.saveConfirm.missing', { table: `${table.family} ${table.name}`, file: where }))) {
+                    void act('save', table);
+                  }
+                }}
+              >
+                {t('persist.save')}
+              </button>
+            )}
+            {table.state === 'differs' && <span className={styles.note}>{t('persist.differsHint', { file: table.file ?? '' })}</span>}
+            {table.state === 'missing' && <span className={styles.note}>{t('persist.missingHint')}</span>}
+            {table.detail !== undefined && <span className={`${styles.note} mono`}>{table.detail}</span>}
           </li>
         ))}
       </ul>
 
-      {status.problem === undefined && unsaved && (
-        <div>
-          <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void act('save')}>
-            {t('persist.saveAll')}
-          </button>
-        </div>
+      {result !== undefined && result.written.length > 0 && <Callout tone="ok" icon={<CheckIcon />} title={t('persist.saved', { files: result.written.join(', ') })} />}
+      {result?.problem !== undefined && (
+        <Callout tone="warn" icon={<AlertIcon />} title={t('deploy.persisted.problem')} role="alert">
+          <pre className="details">{result.problem.detail}</pre>
+        </Callout>
       )}
-
       {error !== undefined && <ErrorCallout error={error} />}
     </section>
   );

@@ -358,27 +358,66 @@ A change is a list of table operations: adopt, replace (or create), delete.
    through nft. Without a decision the host rolls back by itself, and hopdeck
    reads the watchdog's record to report it. Directories older than a day are
    cleaned up by the next deployment.
-5. **Persist** ([`persist.ts`](../packages/server/src/firewall/persist.ts)). A
-   kept change is saved for boot at once: each managed table goes to
-   `/etc/hopdeck/firewall/<family>-<name>.nft` (counters at zero, expiring elements with
-   their full timeout), written as root through a staged file and a rename;
-   a deleted table's file is removed. Tables changed with Manual override that
-   hopdeck does not manage are not saved: their owner decides what loads at boot.
-   The file loaded at boot is read from the nftables service's command line
-   (`systemctl show -p ExecStart`), else found at its usual path. With the
-   user's consent, hopdeck adds `include "/etc/hopdeck/firewall/*.nft"` at its end, keeping a
-   dated copy, and checks the whole file with `nft -c`, putting the copy back
-   if nft rejects it. Because the include comes last, hopdeck's copy of a table
-   replaces a definition earlier in the file; the UI says when a table is
-   defined there too, since deleting it in hopdeck does not remove it from there.
-   So does the file itself: above such a definition hopdeck keeps a two-line
-   comment saying its file replaces the table at boot, so changes there have no
-   effect. It adds the note once the include is there and the table is saved,
-   takes it away when that is no longer true, and changes nothing else in the
-   file; a dated copy and `nft -c` guard each change, and the file is written
-   over itself, keeping its mode, owner and SELinux label.
-   Saving needs root: with sudo for nft only, the UI explains why it cannot.
-   Tested with a real restart of the Debian test host.
+5. **Persist** ([`persist.ts`](../packages/server/src/firewall/persist.ts),
+   [`config-file.ts`](../packages/core/src/firewall/config-file.ts)). A kept
+   change is saved for boot at once, in the files nft loads then, where they
+   define each table (decided 2026-12-05; until 0.5 hopdeck kept copies in
+   `/etc/hopdeck/firewall` and an include made them replace the originals,
+   which left a table in two places and lost its variables).
+   - The file loaded at boot is read from the nftables service's command
+     line (`systemctl show -p ExecStart`), else found at its usual path;
+     hopdeck reads it as root with every file it includes, as nft would
+     (globs sorted as glob(3) does, relative paths from /etc), and finds the
+     one block that defines each table. An empty block and `delete table`
+     only start it afresh; a second block with content, an include inside
+     the table or commands that add to it from outside (`add rule inet
+     filter ...`) mean it is made in several places, and hopdeck writes none
+     of it.
+   - **In place:** the change is written into that block, touching only what
+     differs between the table before and after: rules matched by their
+     place (rule N of a chain in the file is rule N live), only changed rules
+     rewritten, added ones after the rule before them, removed ones taken
+     out with their line; chains, sets and the table's comment likewise. The
+     rest of the file stays as written: `define`s, `$VARIABLES` in rules left
+     alone, comments, indentation, other tables. A rule hopdeck writes is in
+     nft's own words, values where variables stood.
+   - **Is the file the live table?** Matching rules by place holds only if
+     the file defines the table as it was live before the change. hopdeck
+     loads the file's block, with the `define`s before it, as a dormant copy
+     (`hopdeck_check_*`, `flags dormant`, the block's own flags left out),
+     whose base chains hook into nothing, reads it back and removes it; its
+     chains, rules and sets, without handles, counters and elements, must be
+     the live table's, and its comment and flags must match too. Then it
+     loads the edited block the same way, which must be the new table. If
+     either fails, the review says why and offers to write the whole table
+     as it is live into its block (its variables and comments in it are
+     lost), or to leave the files alone.
+   - **Elements** added or removed are written into the set's `elements = {
+     ... }` as it is written; elements other tools add at run time (fail2ban,
+     rules with `update @set`) never get into the file, nor does a set left
+     alone change there.
+   - **New tables** go into a file of their own in a directory the main file
+     includes with a wildcard (`include "/etc/nftables.d/*.nft"` on Alpine),
+     else at the end of the main file (only directories under /etc: Alpine
+     also includes /var/lib/nftables, where its service dumps state). A
+     deleted table's block is taken out; a file of its own that holds
+     nothing else goes with it.
+   - **Writing:** the plan is made with the change, so the review shows each
+     file's diff before anything is applied; at confirmation the files must
+     be as they were then, or nothing is written. Each file is written over
+     itself through a checked copy, keeping its mode, owner and SELinux
+     label, after a copy in `/var/lib/hopdeck/firewall/backups/STAMP/PATH`
+     (the last 30 writes). `nft -c` checks the whole configuration before
+     (if it fails already, hopdeck writes nothing) and after; if nft refuses
+     it, every file is put back.
+   - Tables of other tools, which live only in the kernel, are never written;
+     tables changed with Manual override that hopdeck does not manage are
+     not saved. "After a reboot" shows where each managed table is defined
+     and whether the file defines it as it is live, and writes one as it is
+     live on request.
+   - Saving needs root: with sudo for nft only, the UI explains why it
+     cannot. Tested on Debian, AlmaLinux and Alpine test hosts, with their
+     service reloading the configuration.
 
 Every step is logged as a JSON line in `changes.log` next to `hosts.json`,
 and on the host with `logger -t hopdeck`. A kept change also becomes a version
@@ -493,8 +532,8 @@ root ([`staging.ts`](../packages/server/src/hosts/staging.ts)).
   `change.nft` between hopdeck writing and root using them. The directory
   belongs to root (mode 700), and every file gets in through a copy root
   makes and checks against the SHA-256 hopdeck computed; a swapped file fails
-  the check and nothing is used. Boot files in `/etc/hopdeck/firewall` are
-  written the same way.
+  the check and nothing is used. Files loaded at boot are written the same
+  way.
 - Commands take their arguments as argv, never through a local shell; over
   SSH each argument is quoted. Values that go into nft input (table
   definitions, elements, trace filters) are checked first: one table block
@@ -754,9 +793,9 @@ too):
 | Firewall | changed through nft | changed through UCI (rpcd); nftables shown only |
 
 Both directories belong to root with mode 700. Each module keeps its files in
-a subdirectory of its own, such as `/etc/hopdeck/firewall` for the tables that
-load at boot, so settings of the host and of other modules can sit beside
-them. On OpenWrt the server refuses to plan nft changes or save tables
+a subdirectory of its own, such as `/var/lib/hopdeck/firewall` for the
+firewall's history and copies of the files it changed, so settings of the
+host and of other modules can sit beside them. On OpenWrt the server refuses to plan nft changes or save tables
 (`platform-read-only`): the firewall is changed through UCI (see below), and
 the nftables view, without edit actions, says why. Tracing still works, since
 its temporary table changes no verdict.

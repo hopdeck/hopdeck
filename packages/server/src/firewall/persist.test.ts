@@ -1,194 +1,186 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { platform } from '@hopdeck/core';
-import { existsSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Deployments, readTable, type DeployTarget } from './deploy.ts';
 import { parseFacts } from '../hosts/facts.ts';
-import { addInclude, bootDefinition, bootDirectory, includeLine, mainConfigNote, persistenceStatus, persistTables, tableFile, withTableNotes, type PersistTarget } from './persist.ts';
+import { persistChange, persistenceStatus, planPersist, saveTable, type PersistTarget } from './persist.ts';
 import { DEBIAN_FACTS, FakeExecutor } from '../testing/fake-executor.ts';
 import { hasAccount, hostTarget, testHost, type Account } from '../testing/test-host.ts';
 
-describe('tableFile and bootDefinition', () => {
-  it('names files safely', () => {
-    const directory = bootDirectory(platform('linux'));
-    expect(directory).toBe('/etc/hopdeck/firewall');
-    expect(tableFile(directory, 'inet', 'filter')).toBe('/etc/hopdeck/firewall/inet-filter.nft');
-    expect(tableFile(directory, 'ip', 'a b/c')).toBe('/etc/hopdeck/firewall/ip-a%20b%2fc.nft');
-  });
-
+describe('persistence without a host to save on', () => {
   it('saves nothing on OpenWrt, whose boot firewall comes from UCI', async () => {
     const executor = new FakeExecutor(() => new Error('must not run'));
     const facts = { ...parseFacts(DEBIAN_FACTS), platform: 'openwrt' as const };
     const target: PersistTarget = { kind: 'ssh', executor, access: { executor, nftPath: '/usr/sbin/nft', privilege: { kind: 'root' } }, facts };
     const status = await persistenceStatus(target);
     expect(status.problem).toMatchObject({ code: 'persistence-unavailable', detail: expect.stringContaining('UCI') });
-    expect(await persistTables(target, [{ family: 'inet', name: 'filter' }])).toMatchObject({ written: [], problem: { code: 'persistence-unavailable' } });
+    expect((await planPersist(target, [])).plan.problem).toMatchObject({ code: 'persistence-unavailable' });
     expect(executor.calls).toEqual([]);
   });
-
-  it('loads at boot with fresh counters and full timeouts, replacing any earlier definition', () => {
-    const listing = 'table inet t {\n\tcounter c {\n\t\tpackets 12 bytes 3400\n\t}\n\tset s {\n\t\telements = { 10.0.0.1 timeout 1h expires 59m12s }\n\t}\n}\n';
-    const boot = bootDefinition('inet', 't', listing);
-    expect(boot).toContain('table inet t {}\ndelete table inet t\ntable inet t {');
-    expect(boot).toContain('packets 0 bytes 0');
-    expect(boot).toContain('10.0.0.1 timeout 1h }');
-    expect(boot.startsWith('# Written by hopdeck')).toBe(true);
-  });
 });
 
-describe('withTableNotes', () => {
-  const include = includeLine('/etc/hopdeck/firewall');
-  const filter = { family: 'inet' as const, name: 'filter', file: '/etc/hopdeck/firewall/inet-filter.nft' };
-  // As Debian ships it, with hopdeck's include added at the end.
-  const main = [
-    '#!/usr/sbin/nft -f',
-    '',
-    'flush ruleset',
-    '',
-    'table inet filter {',
-    '\tchain input {',
-    '\t\ttype filter hook input priority filter;',
-    '\t}',
-    '}',
-    'table ip nat {',
-    '}',
-    '',
-    '# Added by hopdeck: the tables it manages are in /etc/hopdeck/firewall.',
-    include,
-    '',
-  ].join('\n');
-
-  it('notes above a table it defines that hopdeck\'s file replaces at boot, once', () => {
-    const noted = withTableNotes(main, include, [filter]);
-    const lines = noted.split('\n');
-    const at = lines.indexOf('table inet filter {');
-    expect(lines.slice(at - 2, at)).toEqual(mainConfigNote(filter.file));
-    expect(noted.split('\n').filter((line) => line.startsWith('# Managed by hopdeck'))).toHaveLength(1);
-    expect(withTableNotes(noted, include, [filter])).toBe(noted);
-    // Everything else stays as it was.
-    expect(noted.replace(`${mainConfigNote(filter.file).join('\n')}\n`, '')).toBe(main);
-  });
-
-  it('takes a note away once it is no longer true, and keeps the user\'s own comments', () => {
-    const noted = withTableNotes(`# Managed by hopdeck: my own words\n${main}`, include, [filter]);
-    expect(withTableNotes(noted, include, [])).toBe(`# Managed by hopdeck: my own words\n${main}`);
-  });
-
-  it('notes nothing after the include, nor without it: hopdeck\'s files do not replace those', () => {
-    const after = `${main}table inet late {\n}\n`;
-    expect(withTableNotes(after, include, [{ family: 'inet', name: 'late', file: 'x' }])).toBe(after);
-    const without = main.replace(include, '');
-    expect(withTableNotes(without, include, [filter])).toBe(without);
-  });
-
-  it('keeps the indent of the table it notes, and finds quoted names', () => {
-    const quoted = `${'\t'}table inet "my table" {\n${'\t'}}\n${include}\n`;
-    expect(withTableNotes(quoted, include, [{ family: 'inet', name: 'my table', file: 'f' }]).split('\n')[0]).toBe(`\t${mainConfigNote('f')[0]}`);
-  });
-});
-
-// Against a test host: dev/test-host/up.sh [SYSTEM] (or dev/vm-host/up.sh), then HOPDECK_TEST_HOST=1 (see testing/test-host.ts).
 /** Where each system keeps the configuration its firewall service loads at boot. */
 const MAIN_CONFIG: Record<string, string> = { debian: '/etc/nftables.conf', alma: '/etc/sysconfig/nftables.conf', alpine: '/etc/nftables.nft' };
 
-describe.skipIf(testHost?.platform !== 'linux')('persistence on the test host', { timeout: 90_000 }, () => {
+/** A table as people write one: a variable on top, comments, a set. */
+const WRITTEN = `
+# Added by hopdeck's tests.
+define HD_PORT = 2222
+table inet hopdeck_vars {
+	comment "managed by hopdeck"
+	set seen {
+		type ipv4_addr
+		flags timeout
+		elements = { 192.0.2.1 }
+	}
+
+	chain input {
+		# kept as written
+		tcp dport $HD_PORT accept
+		tcp dport 80 drop
+	}
+}
+`;
+
+describe.skipIf(testHost?.platform !== 'linux')('persistence on the test host', { timeout: 120_000 }, () => {
   let root: PersistTarget & { deploy: DeployTarget };
-  let backup: string | undefined;
+  let original: string | undefined;
   const systemd = testHost?.init === 'systemd';
   const main = MAIN_CONFIG[testHost?.system.replace(/\d+$/, '') ?? ''] ?? '';
-  // As HostManager wires it: a kept change is saved for boot.
-  const deployments = new Deployments({ seconds: 30, afterConfirm: (view) => persistTables(root, view.tables) });
+  // As HostManager wires it: planned with the change, saved once it is kept.
+  const deployments = new Deployments({
+    seconds: 30,
+    planPersist: (_target, inputs) => planPersist(root, inputs),
+    afterConfirm: (_view, _target, persist) => persistChange(root, persist.inputs, persist.basis!, persist.choices),
+  });
 
   const connect = async (account: Account) => {
     const deploy = await hostTarget(account, await mkdtemp(`${tmpdir()}/hopdeck-persist-`));
     return { kind: 'ssh' as const, executor: deploy.executor, access: deploy.access, facts: deploy.facts, deploy };
   };
+  const sh = async (script: string, ...args: string[]) => (await root.executor.exec(['sh', '-c', script, 'sh', ...args])).stdout;
+  const read = (path = main) => sh('cat "$1"', path);
   // What the machine does at boot: its firewall service loads the main configuration again.
-  const reload = () => root.executor.exec(systemd ? ['systemctl', 'restart', 'nftables.service'] : ['rc-service', 'nftables', 'restart']);
-  const change = async (changes: Parameters<Deployments['prepare']>[1]) => {
-    const plan = await deployments.prepare(root.deploy, changes);
-    await deployments.apply(plan.id, root.deploy);
-    return deployments.confirm(plan.id, root.deploy);
+  const reload = async () => {
+    const done = await root.executor.exec(systemd ? ['systemctl', 'restart', 'nftables.service'] : ['rc-service', 'nftables', 'restart']);
+    if (done.exitCode !== 0) throw new Error(`the firewall service did not start: ${done.stderr}${await sh('journalctl -u nftables -n 20 --no-pager 2>/dev/null || true')}`);
+  };
+  const live = async (name: string) => (await readTable(root.access, 'inet', name))?.text;
+  const plan = (changes: Parameters<Deployments['prepare']>[1]) => deployments.prepare(root.deploy, changes);
+  const keep = async (planned: Awaited<ReturnType<typeof plan>>, choices = {}) => {
+    expect(planned.validation).toEqual({ ok: true, message: '' });
+    await deployments.apply(planned.id, root.deploy);
+    return deployments.confirm(planned.id, root.deploy, choices);
+  };
+  const replace = async (name: string, edit: (text: string) => string) => {
+    const text = (await live(name))!;
+    return plan([{ kind: 'replace', family: 'inet', table: name, definition: edit(text) }]);
   };
 
   beforeAll(async () => {
     root = await connect('root');
+    original = await read();
+    await sh('printf "%s" "$2" >> "$1"', main, WRITTEN);
+    await reload();
   });
 
   afterAll(async () => {
     // Put the test host back as it was.
-    if (backup !== undefined) await root.executor.exec(['cp', '-p', backup, main]);
-    await root.executor.exec(['sh', '-c', 'rm -rf /etc/hopdeck "$1".hopdeck-backup-*', 'sh', main]);
-    await reload();
+    if (original !== undefined) await sh('printf "%s" "$2" > "$1"', main, original);
+    await sh('rm -f /etc/nftables.d/inet-hopdeck_*.nft; rm -rf /var/lib/hopdeck/firewall/backups');
+    await reload().catch(() => undefined);
   });
 
-  it('finds the configuration that loads at boot', async () => {
+  it('finds the configuration that loads at boot, and where its tables are', async () => {
     const status = await persistenceStatus(root);
-    expect(status).toMatchObject(
-      systemd
-        ? { mainConfig: main, source: 'service', serviceEnabled: true, includePresent: false }
-        : { mainConfig: main, source: 'guess', includePresent: false },
-    );
+    expect(status).toMatchObject(systemd ? { mainConfig: main, source: 'service', serviceEnabled: true } : { mainConfig: main, source: 'guess' });
+    expect(status.newTables).toEqual(main === '/etc/nftables.nft' ? { kind: 'directory', directory: '/etc/nftables.d' } : { kind: 'main' });
+    expect(status.tables.find((table) => table.name === 'hopdeck_vars')).toMatchObject({ file: main, state: 'saved', line: expect.any(Number) });
   });
 
-  it('adds the include once, keeping a backup', async () => {
-    await addInclude(root);
-    await addInclude(root);
-    const text = (await root.executor.exec(['cat', main])).stdout;
-    expect(text.split('\n').filter((line) => line === includeLine('/etc/hopdeck/firewall'))).toHaveLength(1);
-    backup = (await root.executor.exec(['sh', '-c', 'ls "$1".hopdeck-backup-*', 'sh', main])).stdout.trim();
-    expect(backup).toMatch(/hopdeck-backup-\d{14}$/);
-    expect((await persistenceStatus(root)).includePresent).toBe(true);
-    // Root's alone: host settings and the boot tables.
-    expect((await root.executor.exec(['stat', '-c', '%a %U', '/etc/hopdeck', '/etc/hopdeck/firewall'])).stdout).toBe('700 root\n700 root\n');
-  });
-
-  it('keeps a kept change across a reload of the boot configuration, and forgets a deleted table', async () => {
-    const created = await change([{ kind: 'replace', family: 'inet', table: 'hopdeck_boot', definition: 'table inet hopdeck_boot {\n\tset s {\n\t\ttype ipv4_addr\n\t}\n}\n' }]);
-    expect(created.persisted).toMatchObject({ written: ['/etc/hopdeck/firewall/inet-hopdeck_boot.nft'], removed: [] });
-    expect((await persistenceStatus(root)).tables).toEqual([
-      { family: 'inet', name: 'hopdeck_boot', file: '/etc/hopdeck/firewall/inet-hopdeck_boot.nft', state: 'saved', alsoInMainConfig: false },
-    ]);
-
-    expect((await reload()).exitCode).toBe(0);
-    expect((await readTable(root.access, 'inet', 'hopdeck_boot'))?.text).toContain('comment "managed by hopdeck"');
-
-    const deleted = await change([{ kind: 'delete', family: 'inet', table: 'hopdeck_boot' }]);
-    expect(deleted.persisted).toMatchObject({ written: [], removed: ['/etc/hopdeck/firewall/inet-hopdeck_boot.nft'] });
+  it('changes a table where its file defines it, keeping the variables and comments', async () => {
+    const before = await read();
+    const planned = await replace('hopdeck_vars', (text) => text.replace('tcp dport 80 drop', 'tcp dport 80 reject'));
+    expect(planned.persist?.tables).toEqual([expect.objectContaining({ how: 'in-place', file: main })]);
+    const kept = await keep(planned);
+    expect(kept.persisted).toMatchObject({ written: [main], skipped: [], backups: [expect.stringMatching(/^\/var\/lib\/hopdeck\/firewall\/backups\/\d{8}-\d{6}\/etc\//)] });
+    expect(await read()).toBe(before.replace('tcp dport 80 drop', 'tcp dport 80 reject'));
     await reload();
-    expect(await readTable(root.access, 'inet', 'hopdeck_boot')).toBeUndefined();
+    expect(await live('hopdeck_vars')).toContain('tcp dport 80 reject');
+    expect((await persistenceStatus(root)).tables.find((table) => table.name === 'hopdeck_vars')?.state).toBe('saved');
   });
 
-  it('notes in the main configuration that hopdeck\'s file replaces a table defined there, and takes the note away with the table', async () => {
-    const file = '/etc/hopdeck/firewall/inet-hopdeck_main.nft';
-    const read = async () => (await root.executor.exec(['cat', main])).stdout;
-    // The main configuration defines the table too, before the include, as Debian's does with inet filter.
-    const insert = 'awk -v inc="$2" \'$0 == inc { print "table inet hopdeck_main {"; print "}" } { print }\' "$1" > "$1.t" && cat "$1.t" > "$1" && rm "$1.t"';
-    await root.executor.exec(['sh', '-c', insert, 'sh', main, includeLine('/etc/hopdeck/firewall')]);
-    const mode = (await root.executor.exec(['stat', '-c', '%a', main])).stdout;
+  it('keeps elements other tools add out of the file, and writes those hopdeck adds into its elements', async () => {
+    // As fail2ban or a rule with "update @set" would: an element the file does not have.
+    await sh('nft add element inet hopdeck_vars seen "{ 198.51.100.9 timeout 1h }"');
+    const kept = await keep(await plan([{ kind: 'elements', family: 'inet', table: 'hopdeck_vars', set: 'seen', setKind: 'set', add: ['203.0.113.5'], remove: [] }]));
+    expect(kept.persist?.tables).toEqual([expect.objectContaining({ how: 'in-place' })]);
+    const text = await read();
+    expect(text).toContain('elements = { 192.0.2.1, 203.0.113.5 }');
+    expect(text).not.toContain('198.51.100.9');
+  });
 
-    await change([{ kind: 'replace', family: 'inet', table: 'hopdeck_main', definition: 'table inet hopdeck_main {\n\tset s {\n\t\ttype ipv4_addr\n\t}\n}\n' }]);
-    const noted = (await read()).split('\n');
-    const at = noted.indexOf('table inet hopdeck_main {');
-    expect(noted.slice(at - 2, at)).toEqual(mainConfigNote(file));
-    expect((await root.executor.exec(['stat', '-c', '%a', main])).stdout).toBe(mode);
-    expect((await reload()).exitCode).toBe(0);
+  it('stops when the file says other than the live table, and writes it whole when asked', async () => {
+    await sh('nft add rule inet hopdeck_vars input tcp dport 8080 accept');
+    const planned = await replace('hopdeck_vars', (text) => text.replace('tcp dport 80 reject', 'tcp dport 80 drop'));
+    const [table] = planned.persist!.tables;
+    expect(table).toMatchObject({ how: 'none', choice: { reason: 'differs' } });
+    expect(table!.choice!.differences!.some((line) => line.kind === 'add' && line.text.includes('8080'))).toBe(true);
 
-    await change([{ kind: 'delete', family: 'inet', table: 'hopdeck_main' }]);
-    const after = await read();
-    expect(after).not.toContain('# Managed by hopdeck');
-    expect(after).toContain('table inet hopdeck_main {');
+    const skipped = await keep(planned, {});
+    expect(skipped.persisted).toMatchObject({ written: [], skipped: ['inet hopdeck_vars'] });
+    expect(await read()).not.toContain('8080');
+
+    const whole = await keep(await replace('hopdeck_vars', (text) => text.replace('tcp dport 80 drop', 'tcp dport 80 reject')), { 'inet hopdeck_vars': 'whole' });
+    expect(whole.persisted).toMatchObject({ written: [main] });
+    const text = await read();
+    expect(text).toContain('tcp dport 8080 accept');
+    expect(text).toContain('define HD_PORT = 2222');
+    // In this table the value now stands where the variable did.
+    expect(text).toContain('tcp dport 2222 accept');
+    await reload();
+    expect(await live('hopdeck_vars')).toContain('tcp dport 8080 accept');
+  });
+
+  it('puts a new table where new tables go, and takes a deleted one out', async () => {
+    const created = await keep(await plan([{ kind: 'replace', family: 'inet', table: 'hopdeck_new', definition: 'table inet hopdeck_new {\n\tchain c {\n\t}\n}\n' }]));
+    const directory = main === '/etc/nftables.nft';
+    const file = directory ? '/etc/nftables.d/inet-hopdeck_new.nft' : main;
+    expect(created.persist?.tables).toEqual([expect.objectContaining({ how: directory ? 'new-file' : 'append', file })]);
+    expect(await read(file)).toContain('table inet hopdeck_new {\n\tcomment "managed by hopdeck"\n');
+    await reload();
+    expect(await live('hopdeck_new')).toBeDefined();
+
+    const deleted = await keep(await plan([{ kind: 'delete', family: 'inet', table: 'hopdeck_new' }]));
+    expect(deleted.persisted).toMatchObject(directory ? { removed: [file] } : { written: [main] });
+    expect(await sh('cat "$1" 2>/dev/null || true', file)).not.toContain('hopdeck_new');
+    await reload();
+    expect(await live('hopdeck_new')).toBeUndefined();
+  });
+
+  it('never writes the tables of other tools, which live only in the kernel', async () => {
+    await sh('nft add table inet f2b-table; nft add chain inet f2b-table f2b-chain');
+    const kept = await keep(await replace('hopdeck_vars', (text) => text.replace('tcp dport 80 reject', 'tcp dport 80 drop')));
+    expect(kept.persisted?.written).toEqual([main]);
+    expect(await read()).not.toContain('f2b');
+    expect((await persistenceStatus(root)).tables.map((table) => table.name)).not.toContain('f2b-table');
+  });
+
+  it('saves a table as it is live from "After a reboot"', async () => {
+    await sh('nft add rule inet hopdeck_vars input tcp dport 9090 accept');
+    expect((await persistenceStatus(root)).tables.find((table) => table.name === 'hopdeck_vars')?.state).toBe('differs');
+    expect(await saveTable(root, 'inet', 'hopdeck_vars')).toMatchObject({ written: [main] });
+    expect(await read()).toContain('tcp dport 9090 accept');
+    expect((await persistenceStatus(root)).tables.find((table) => table.name === 'hopdeck_vars')?.state).toBe('saved');
   });
 
   it.skipIf(!hasAccount('nopass'))('says why nothing can be saved when sudo allows only nft', async () => {
     const nopass = await connect('nopass');
     const status = await persistenceStatus(nopass);
     expect(status.problem).toMatchObject({ code: 'persistence-unavailable', detail: expect.stringContaining('sudo allows only nft') });
-    expect((await persistTables(nopass, [{ family: 'inet', name: 'x' }])).problem?.code).toBe('persistence-unavailable');
   });
 });
 

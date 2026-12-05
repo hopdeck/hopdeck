@@ -40,7 +40,7 @@ const TEXTS = new Map<string, ErrorText>([
   ['deployment-state', { title: 'error.deployment-state.title', hint: 'error.deployment-state.hint' }],
   ['deployment-not-found', { title: 'error.deployment-not-found.title', hint: 'error.deployment-not-found.hint' }],
   ['persistence-unavailable', { title: 'error.persistence-unavailable.title' }],
-  ['include-rejected', { title: 'error.include-rejected.title', hint: 'error.include-rejected.hint' }],
+  ['boot-config-rejected', { title: 'error.boot-config-rejected.title', hint: 'error.boot-config-rejected.hint' }],
   ['invalid-filter', { title: 'error.invalid-filter.title', hint: 'error.invalid-filter.hint' }],
   ['trace-unavailable', { title: 'error.trace-unavailable.title', hint: 'error.trace-unavailable.hint' }],
   ['trace-not-found', { title: 'error.trace-not-found.title', hint: 'error.trace-not-found.hint' }],

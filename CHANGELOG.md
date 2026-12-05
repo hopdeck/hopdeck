@@ -38,6 +38,19 @@
 
 ### Changed
 
+- Kept changes are saved where the configuration nft loads at boot defines
+  each table, `/etc/nftables.conf` or a file it includes, instead of in
+  copies in /etc/hopdeck/firewall that an include put over the originals.
+  Only what changed is written: rules left alone keep their text, with
+  their variables and comments, and so does the rest of the file. The
+  review shows each file's diff before the change is applied. hopdeck
+  checks the file against the live table first; when they differ, it says
+  how and asks whether to write the whole table as it is live or leave the
+  file alone. Elements other tools add at run time, such as fail2ban's,
+  stay out of the file. New tables go into a directory the configuration
+  includes, or at the end of the main file. Each write keeps a copy of the
+  file in /var/lib/hopdeck/firewall/backups. Hosts with copies from earlier
+  versions are not moved over.
 - A traffic rule dragged elsewhere on OpenWrt is marked as changed, not the
   rules it passed.
 - The tabs of a host wrap onto a second row when they do not fit, each group

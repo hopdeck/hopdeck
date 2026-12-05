@@ -20,6 +20,7 @@ export * from './firewall/rule-form.ts';
 export * from './firewall/table-edit.ts';
 export * from './firewall/set-elements.ts';
 export * from './firewall/trace.ts';
+export * from './firewall/config-file.ts';
 export * from './firewall/packet-log.ts';
 export * from './firewall/port-forward.ts';
 export * from './firewall/live.ts';

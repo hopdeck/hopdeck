@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import type { DeploymentView, TableChange } from '@hopdeck/core';
+import type { DeploymentView, PersistChoices, PersistPlanTable, TableChange } from '@hopdeck/core';
 import { useEffect, useRef, useState } from 'react';
 import { api } from '../../api.ts';
 import { Callout } from '../../components/Callout.tsx';
@@ -48,6 +48,8 @@ export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, onCl
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<ErrorInfo>();
   const [now, setNow] = useState(Date.now());
+  // For tables the files cannot take in place: write them whole, or leave the files alone.
+  const [choices, setChoices] = useState<PersistChoices>({});
 
   const open = changes !== undefined;
   const awaiting = view?.state === 'awaiting-confirmation';
@@ -72,6 +74,7 @@ export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, onCl
     if (open && !element.open) {
       setView(undefined);
       setError(undefined);
+      setChoices({});
       element.showModal();
       void run(() => api.post(`/hosts/${encodeURIComponent(hostId)}/deployments`, { changes, ...(restoredFrom !== undefined && { restoredFrom }) }));
     } else if (!open && element.open) {
@@ -103,7 +106,9 @@ export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, onCl
     onClose({ changed: finished && view?.state !== 'invalid', view, error });
   }
 
-  const act = (action: 'apply' | 'confirm' | 'rollback') => run(() => api.post(`/deployments/${view!.id}/${action}`));
+  const act = (action: 'apply' | 'confirm' | 'rollback') =>
+    run(() => api.post(`/deployments/${view!.id}/${action}`, action === 'confirm' ? { persist: choices } : undefined));
+  const deciding = view !== undefined && (view.state === 'planned' || awaiting);
 
   return (
     <dialog
@@ -154,8 +159,23 @@ export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, onCl
                     <NftCode text={table.rollback.trimEnd()} block />
                   </details>
                 )}
+                {deciding && view.persist?.tables
+                  .filter((saved) => saved.family === table.family && saved.name === table.name)
+                  .map((saved) => (
+                    <Saving
+                      key="saving"
+                      table={saved}
+                      choice={choices[`${saved.family} ${saved.name}`] ?? 'skip'}
+                      onChoice={(choice) => setChoices((current) => ({ ...current, [`${saved.family} ${saved.name}`]: choice }))}
+                    />
+                  ))}
               </section>
             ))}
+            {deciding && view.persist?.problem !== undefined && (
+              <Callout tone="warn" icon={<AlertIcon />} title={t('deploy.saving.unavailable')}>
+                <pre className="details">{view.persist.problem.detail}</pre>
+              </Callout>
+            )}
 
             {view.state === 'planned' && <p className={styles.valid}>{t('deploy.valid')}</p>}
             {view.state === 'invalid' && (
@@ -237,6 +257,64 @@ function Safety({ view }: { view: DeploymentView }) {
   );
 }
 
+/** How a table of the change gets into the files loaded at boot; where it cannot in place, the choice. */
+function Saving({ table, choice, onChoice }: { table: PersistPlanTable; choice: 'whole' | 'skip'; onChoice(choice: 'whole' | 'skip'): void }) {
+  const { t } = useI18n();
+  const file = table.file ?? '';
+  if (table.notManaged === true) return <p className={styles.method}>{t('deploy.saving.notManaged')}</p>;
+  if (table.problem !== undefined) {
+    return (
+      <Callout tone="warn" icon={<AlertIcon />} title={t('deploy.saving.problem')}>
+        <pre className="details">{table.problem.detail}</pre>
+      </Callout>
+    );
+  }
+  if (table.choice !== undefined) {
+    const differs = table.choice.reason === 'differs';
+    return (
+      <Callout tone="warn" icon={<AlertIcon />} title={t(differs ? 'deploy.saving.differs' : 'deploy.saving.notInPlace', { file })}>
+        {differs ? <p>{t('deploy.saving.differsHint')}</p> : <pre className="details">{table.choice.detail}</pre>}
+        {table.choice.differences !== undefined && (
+          <details className={styles.commands}>
+            <summary>{t('deploy.saving.differences', { file })}</summary>
+            <DiffView diff={table.choice.differences} />
+          </details>
+        )}
+        <fieldset className={styles.choices}>
+          <legend className="visually-hidden">{t('deploy.saving.choose')}</legend>
+          <label className={styles.choice}>
+            <input type="radio" checked={choice === 'skip'} onChange={() => onChoice('skip')} />
+            {t('deploy.saving.skip', { file })}
+          </label>
+          <label className={styles.choice}>
+            <input type="radio" checked={choice === 'whole'} onChange={() => onChoice('whole')} />
+            {t('deploy.saving.whole', { file })}
+          </label>
+        </fieldset>
+        <details className={styles.commands}>
+          <summary>{t('deploy.saving.wholeDiff', { file })}</summary>
+          <DiffView diff={table.diff} />
+        </details>
+      </Callout>
+    );
+  }
+  if (table.how === 'none') return null;
+  return (
+    <details className={styles.commands}>
+      <summary>{t(HOW[table.how], { file })}</summary>
+      <DiffView diff={table.diff} />
+    </details>
+  );
+}
+
+const HOW: Record<Exclude<PersistPlanTable['how'], 'none'>, MessageKey> = {
+  'in-place': 'deploy.saving.inPlace',
+  whole: 'deploy.saving.wholeWritten',
+  'new-file': 'deploy.saving.newFile',
+  append: 'deploy.saving.append',
+  remove: 'deploy.saving.remove',
+};
+
 /** What a kept change left for the next boot. */
 function Persisted({ result }: { result: NonNullable<DeploymentView['persisted']> }) {
   const { t } = useI18n();
@@ -253,8 +331,10 @@ function Persisted({ result }: { result: NonNullable<DeploymentView['persisted']
               <li key={file}>{t('deploy.persisted.removed', { file })}</li>
             ))}
           </ul>
+          {(result.backups ?? []).length > 0 && <p className={styles.method}>{t('deploy.persisted.backups', { files: result.backups!.join(', ') })}</p>}
         </Callout>
       )}
+      {result.skipped.length > 0 && <Callout tone="warn" icon={<AlertIcon />} title={t('deploy.persisted.skipped', { tables: result.skipped.join(', ') })} />}
       {result.notManaged.length > 0 && (
         <Callout tone="warn" icon={<AlertIcon />} title={t('deploy.persisted.notManaged', { tables: result.notManaged.join(', ') })} />
       )}

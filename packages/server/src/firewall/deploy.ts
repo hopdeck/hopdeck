@@ -27,6 +27,8 @@ import {
   type Family,
   type HostKind,
   type Listing,
+  type PersistChoices,
+  type PersistPlan,
   type PersistResult,
   type Platform,
   type TableChange,
@@ -37,6 +39,7 @@ import { randomUUID } from 'node:crypto';
 import { HostError } from '../hosts/errors.ts';
 import { runAsRoot, runNft, type NftAccess } from '../hosts/privilege.ts';
 import { inStaging, makeStaging, removeStaging, stageFile, type Staging } from '../hosts/staging.ts';
+import type { PersistBasis, PersistInput } from './persist.ts';
 
 /** Everything deploying to one host needs; HostManager builds it. */
 export interface DeployTarget {
@@ -66,8 +69,10 @@ export interface DeploymentsOptions {
   seconds?: number;
   /** Records what happened, e.g. into the change log. */
   log?: (entry: DeployLogEntry) => void | Promise<void>;
-  /** Saves a kept change for boot. */
-  afterConfirm?: (view: DeploymentView, target: DeployTarget) => Promise<PersistResult>;
+  /** Plans how a change will be saved for boot, to show before it is applied. */
+  planPersist?: (target: DeployTarget, inputs: readonly PersistInput[]) => Promise<{ plan: PersistPlan; basis: PersistBasis } | undefined>;
+  /** Saves a kept change for boot, as planned, with the user's choices; undefined where nothing boots (the sandbox). */
+  afterConfirm?: (view: DeploymentView, target: DeployTarget, persist: { inputs: readonly PersistInput[]; basis: PersistBasis | undefined; choices: PersistChoices }) => Promise<PersistResult | undefined>;
   /** Then records it in the host's history. */
   record?: (view: DeploymentView, target: DeployTarget) => Promise<NonNullable<DeploymentView['recorded']>>;
 }
@@ -90,6 +95,8 @@ interface Deployment {
   createdAt: number;
   /** How the watchdog was started, to know what "unavailable" meant. */
   watchdogCommand: readonly string[] | undefined;
+  /** What saving the change for boot needs: the tables, and what planning saw. */
+  persist: { inputs: PersistInput[]; basis: PersistBasis | undefined };
 }
 
 const PLAN_LIFETIME_MS = 15 * 60_000;
@@ -132,6 +139,7 @@ export class Deployments {
   readonly #deployments = new Map<string, Deployment>();
   readonly #seconds: number;
   readonly #log: DeploymentsOptions['log'];
+  readonly #planPersist: DeploymentsOptions['planPersist'];
   readonly #afterConfirm: DeploymentsOptions['afterConfirm'];
   readonly #recordKept: DeploymentsOptions['record'];
   /** Hosts with an apply, confirmation or rollback under way, and how many. */
@@ -140,6 +148,7 @@ export class Deployments {
   constructor(options: DeploymentsOptions = {}) {
     this.#seconds = options.seconds ?? 60;
     this.#log = options.log;
+    this.#planPersist = options.planPersist;
     this.#afterConfirm = options.afterConfirm;
     this.#recordKept = options.record;
   }
@@ -209,6 +218,18 @@ export class Deployments {
     if (!validation.ok) await removeStaging(target, staging);
 
     const watchdog = validation.ok ? await watchdogCommand(target, directory, this.#seconds) : undefined;
+    // How the change will be saved for boot. Not knowing does not stop the change: the review says why.
+    const inputs: PersistInput[] = tables.map((table) => {
+      const change = changes.find((candidate) => candidate.family === table.family && candidate.table === table.name);
+      return change?.kind === 'elements' ? { table, elements: { add: change.add, remove: change.remove } } : { table };
+    });
+    let persist: { plan: PersistPlan; basis: PersistBasis | undefined } | undefined;
+    if (validation.ok && this.#planPersist !== undefined) {
+      persist = await this.#planPersist(target, inputs).catch((error: unknown) => ({
+        plan: { mainConfig: undefined, tables: [], problem: { code: error instanceof HostError ? error.code : 'command-failed', detail: error instanceof HostError ? error.detail : String(error) } },
+        basis: undefined,
+      }));
+    }
     const view: DeploymentView = {
       id: randomUUID(),
       hostId: target.hostId,
@@ -223,8 +244,9 @@ export class Deployments {
       },
       manualOverride: target.manualOverride,
       ...(options.restoredFrom !== undefined && { restoredFrom: options.restoredFrom }),
+      ...(persist !== undefined && { persist: persist.plan }),
     };
-    this.#deployments.set(view.id, { view, annotated, staging, createdAt: Date.now(), watchdogCommand: watchdog?.argv });
+    this.#deployments.set(view.id, { view, annotated, staging, createdAt: Date.now(), watchdogCommand: watchdog?.argv, persist: { inputs, basis: persist?.basis } });
     return view;
   }
 
@@ -311,13 +333,17 @@ export class Deployments {
     return view;
   }
 
-  /** Keeps the change: the watchdog stands down. Close to the deadline, hopdeck waits to report what really happened. */
-  confirm(id: string, target: DeployTarget): Promise<DeploymentView> {
-    return this.#during(target.hostId, () => this.#confirm(id, target));
+  /**
+   * Keeps the change: the watchdog stands down. Close to the deadline, hopdeck
+   * waits to report what really happened. `choices` say what to do with
+   * tables the files cannot take in place.
+   */
+  confirm(id: string, target: DeployTarget, choices: PersistChoices = {}): Promise<DeploymentView> {
+    return this.#during(target.hostId, () => this.#confirm(id, target, choices));
   }
 
-  async #confirm(id: string, target: DeployTarget): Promise<DeploymentView> {
-    const { view, staging } = this.#require(id, 'awaiting-confirmation');
+  async #confirm(id: string, target: DeployTarget, choices: PersistChoices): Promise<DeploymentView> {
+    const { view, staging, persist } = this.#require(id, 'awaiting-confirmation');
     const remaining = Date.parse(view.deadline!) - Date.now();
     await disarm(target, staging);
     if (remaining < RACE_MARGIN_MS) {
@@ -328,7 +354,10 @@ export class Deployments {
     view.state = 'confirmed';
     delete view.deadline;
     await this.#record(view, 'confirmed');
-    if (this.#afterConfirm !== undefined) view.persisted = await this.#afterConfirm(view, target);
+    if (this.#afterConfirm !== undefined) {
+      const persisted = await this.#afterConfirm(view, target, { ...persist, choices });
+      if (persisted !== undefined) view.persisted = persisted;
+    }
     if (this.#recordKept !== undefined) view.recorded = await this.#recordKept(view, target);
     return view;
   }

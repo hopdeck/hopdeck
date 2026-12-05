@@ -29,7 +29,7 @@ const HOST_ERROR_CODES = {
   'rollback-unavailable': true,
   'deployment-state': true,
   'persistence-unavailable': true,
-  'include-rejected': true,
+  'boot-config-rejected': true,
   'invalid-filter': true,
   'trace-unavailable': true,
   'platform-read-only': true,

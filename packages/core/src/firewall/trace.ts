@@ -11,6 +11,11 @@ import { emptyRule, renderRule, type RuleForm } from './rule-form.ts';
 
 /** Tables hopdeck creates to mark the packets it traces. */
 export const TRACE_TABLE_PREFIX = 'hopdeck_trace_';
+/**
+ * Dormant copies of a table from a file, which hopdeck loads for a moment to
+ * see what the file defines; their chains hook into nothing.
+ */
+export const CHECK_TABLE_PREFIX = 'hopdeck_check_';
 
 /** Which packets to trace; every field is optional. */
 export interface TraceFilter {

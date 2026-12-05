@@ -2,78 +2,62 @@
 // Copyright (C) 2026 Mateusz T (Tenir)
 
 import {
+  appendTable,
+  CHECK_TABLE_PREFIX,
+  definesBefore,
+  diffLines,
+  dormantCopy,
+  editElementsInFile,
+  editTableInFile,
+  findTableInConfig,
+  includesOf,
   isManaged,
+  MANAGED_COMMENT,
   normalizedTable,
+  nftName,
+  NftSyntaxError,
+  ownLinesMatch,
   parseListing,
+  parseNft,
   parseRuleset,
   platform,
-  replaceTableScript,
+  removeTableFromFile,
+  replaceTableInFile,
   tableFileName,
+  tableKey,
+  tableOf,
+  tableShape,
   tableText,
   withTableComments,
+  type ConfigFile,
+  type DeploymentTable,
   type Executor,
   type Family,
+  type FileEdit,
   type HostFacts,
   type HostKind,
+  type NftStatement,
+  type PersistChoices,
   type PersistedTable,
   type PersistenceStatus,
+  type PersistPlan,
+  type PersistPlanTable,
   type PersistResult,
-  type Platform,
 } from '@hopdeck/core';
-import { comparable, firewallReadOnly, readTable } from './deploy.ts';
+import { randomBytes } from 'node:crypto';
+import { posix } from 'node:path';
+import { firewallReadOnly } from './deploy.ts';
 import { copyAsRoot, removeTemporaries, sha256, userTemporaries, VERIFIED_COPY } from '../hosts/staging.ts';
 import { HostError } from '../hosts/errors.ts';
 import { runAsRoot, runNft, type NftAccess } from '../hosts/privilege.ts';
 
-/** Where the tables that load at boot go, one file each. */
-export function bootDirectory(host: Platform): string {
-  return `${host.configDir}/firewall`;
-}
-
-export function includeLine(directory: string): string {
-  return `include "${directory}/*.nft"`;
-}
-
-const HEADER = `# Written by hopdeck: this table is managed there, and hopdeck rewrites this file.
-# To change the table by hand for good, remove its "managed by hopdeck" comment in hopdeck first.
-`;
-
 /**
- * The note above a table the main configuration defines, while hopdeck's
- * file replaces it at boot: edits there would have no effect.
+ * Saving kept changes for boot, in the files nft loads then: each table where
+ * a file defines it, changed only where it changed, so the variables,
+ * comments and layout of the files stay as their authors wrote them. Tables
+ * of other tools, which live only in the kernel (fail2ban's, say), are never
+ * written anywhere.
  */
-export function mainConfigNote(file: string): [string, string] {
-  return [`# Managed by hopdeck: ${file} replaces this table at boot,`, '# so changes to it here have no effect. Change it in hopdeck.'];
-}
-
-const NOTE_FIRST = /^\s*# Managed by hopdeck: \S+ replaces this table at boot,$/;
-const NOTE_SECOND = mainConfigNote('')[1];
-
-/**
- * The main configuration with mainConfigNote() above the definition of each
- * of `tables`, and above no other: hopdeck's notes that are no longer true
- * go. Only definitions before the include line count, as hopdeck's files,
- * loaded there, replace only those.
- */
-export function withTableNotes(main: string, include: string, tables: readonly { family: Family; name: string; file: string }[]): string {
-  const lines = main.split('\n');
-  const end = lines.findIndex((line) => line.trim() === include);
-  const out: string[] = [];
-  for (const [index, line] of lines.entries()) {
-    if (NOTE_FIRST.test(line) && lines[index + 1]?.trim() === NOTE_SECOND) continue;
-    if (line.trim() === NOTE_SECOND && NOTE_FIRST.test(lines[index - 1] ?? '')) continue;
-    const table = end !== -1 && index < end ? tables.find(({ family, name }) => tableLine(family, name).test(line)) : undefined;
-    if (table !== undefined) {
-      const indent = /^\s*/.exec(line)![0];
-      out.push(...mainConfigNote(table.file).map((note) => `${indent}${note}`));
-    }
-    out.push(line);
-  }
-  return out.join('\n');
-}
-
-/** Where the main configuration lives when the service does not say. */
-const KNOWN_CONFIGS = ['/etc/nftables.conf', '/etc/sysconfig/nftables.conf', '/etc/nftables.nft'];
 
 export interface PersistTarget {
   kind: HostKind;
@@ -82,136 +66,539 @@ export interface PersistTarget {
   facts: HostFacts;
 }
 
-/** File of a table in the boot directory. */
-export function tableFile(directory: string, family: Family, name: string): string {
-  return `${directory}/${tableFileName(family, name)}`;
+/** Where the main configuration lives when the service does not say. */
+const KNOWN_CONFIGS = ['/etc/nftables.conf', '/etc/sysconfig/nftables.conf', '/etc/nftables.nft'];
+/** Where 0.5 and older kept copies of the tables; never a home for new ones. */
+const OLD_DIRECTORY = '/etc/hopdeck/firewall';
+/** How many dated copies of files hopdeck keeps. */
+const BACKUPS_KEPT = 30;
+
+/** The configuration that loads at boot, read with the files it includes. */
+interface BootConfig {
+  main: string;
+  source: 'service' | 'guess';
+  serviceEnabled: boolean | undefined;
+  root: ConfigFile;
+  /** Every file read, by path. */
+  files: Map<string, ConfigFile>;
 }
 
-/**
- * The table as it should load at boot: replacing any earlier definition, with
- * counters at zero and expiring elements given their full timeout again.
- */
-export function bootDefinition(family: Family, name: string, listing: string): string {
-  return `${HEADER}${replaceTableScript(family, name, normalizedTable(listing))}`;
-}
+type Located = { config?: BootConfig; mainConfig: string | undefined; source: PersistenceStatus['source']; serviceEnabled: boolean | undefined; problem?: { code: 'persistence-unavailable'; detail: string } };
 
-/** Whether saving is possible at all, and how things stand on the host. */
-export async function persistenceStatus(target: PersistTarget): Promise<PersistenceStatus> {
+/** Reads the boot configuration, or says why it cannot be. */
+async function bootConfig(target: PersistTarget): Promise<Located> {
   const unavailable = await unavailableReason(target);
-  const directory = bootDirectory(platform(target.facts.platform));
-  const line = includeLine(directory);
-  const base = { directory, includeLine: line, tables: [] as PersistedTable[] };
-  if (unavailable !== undefined) {
-    return { ...base, mainConfig: undefined, source: 'none', serviceEnabled: undefined, includePresent: false, problem: unavailable };
-  }
-
-  const { mainConfig, source, serviceEnabled } = await findMainConfig(target);
-  const main = mainConfig === undefined ? '' : await readAsRoot(target.access, mainConfig);
-  const includePresent = main.split('\n').some((entry) => entry.trim() === line);
-  const files = await readBootFiles(target.access, directory);
-  const live = await managedTables(target.access);
-
-  const tables: PersistedTable[] = [];
-  for (const { family, name, text } of live) {
-    const file = tableFile(directory, family, name);
-    const saved = files.get(file);
-    const state = saved === undefined ? 'missing' : comparable(saved) === comparable(bootDefinition(family, name, text)) ? 'saved' : 'differs';
-    tables.push({ family, name, file, state, alsoInMainConfig: definesTable(main, family, name) });
-    files.delete(file);
-  }
-  for (const file of files.keys()) {
-    const identity = /^table (\S+) (.+?) \{\}$/m.exec(files.get(file)!);
-    const family = (identity?.[1] ?? 'inet') as Family;
-    const name = identity?.[2]?.replace(/^"(.*)"$/, '$1') ?? file;
-    tables.push({ family, name, file, state: 'orphaned', alsoInMainConfig: definesTable(main, family, name) });
-  }
-  return { ...base, mainConfig, source, serviceEnabled, includePresent, tables };
-}
-
-/**
- * Brings the boot directory in line with the live tables after a kept change: writes
- * managed tables, removes deleted ones. Tables hopdeck does not manage (changed
- * with Manual override) are not saved; their owner decides what loads at boot.
- */
-export async function persistTables(target: PersistTarget, tables: readonly { family: Family; name: string }[]): Promise<PersistResult> {
-  const result: PersistResult = { written: [], removed: [], notManaged: [] };
-  const unavailable = await unavailableReason(target);
-  if (unavailable !== undefined) return { ...result, problem: unavailable };
-  const directory = bootDirectory(platform(target.facts.platform));
-
+  if (unavailable !== undefined) return { mainConfig: undefined, source: 'none', serviceEnabled: undefined, problem: unavailable };
+  const found = await findMainConfig(target);
+  if (found.mainConfig === undefined) return { ...found, problem: { code: 'persistence-unavailable', detail: 'no file that loads nftables at boot was found on this host' } };
   try {
-    for (const { family, name } of tables) {
-      const file = tableFile(directory, family, name);
-      const current = await readTable(target.access, family, name);
-      if (current === undefined) {
-        if (await removeAsRoot(target.access, file)) result.removed.push(file);
-      } else if (isManaged(current.node.table)) {
-        await writeAsRoot(target, file, bootDefinition(family, name, current.text));
-        result.written.push(file);
-      } else {
-        result.notManaged.push(`${family} ${name}`);
+    const files = new Map<string, ConfigFile>();
+    const root = await readConfig(target.access, found.mainConfig, files);
+    return { ...found, config: { main: found.mainConfig, source: found.source as 'service' | 'guess', serviceEnabled: found.serviceEnabled, root, files } };
+  } catch (error) {
+    if (error instanceof NftSyntaxError || error instanceof HostError) {
+      return { ...found, problem: { code: 'persistence-unavailable', detail: error instanceof HostError ? error.detail : error.message } };
+    }
+    throw error;
+  }
+}
+
+/** A file and, through its includes, the files it loads, as nft would load them. */
+async function readConfig(access: NftAccess, main: string, files: Map<string, ConfigFile>): Promise<ConfigFile> {
+  const read = async (path: string, text: string, depth: number): Promise<ConfigFile> => {
+    let statements: NftStatement[];
+    try {
+      statements = parseNft(text);
+    } catch (error) {
+      if (error instanceof NftSyntaxError) throw new NftSyntaxError(`${path}, ${error.message}`);
+      throw error;
+    }
+    const file: ConfigFile = { path, text, statements, included: new Map() };
+    files.set(path, file);
+    const includes = includesOf(text, statements);
+    if (includes.length === 0) return file;
+    // nft's own limit, which also stops a file that includes itself.
+    if (depth >= 16) throw new HostError('persistence-unavailable', `${path} includes files more than 16 levels deep`);
+    const patterns = includes.map((include) => includePath(include.path));
+    const contents = await readFiles(access, patterns);
+    for (const [index, include] of includes.entries()) {
+      const children: ConfigFile[] = [];
+      for (const child of contents.get(patterns[index]!) ?? []) children.push(await read(child.path, child.text, depth + 1));
+      file.included.set(include.statement.start, children);
+    }
+    return file;
+  };
+  const [first] = (await readFiles(access, [main])).get(main) ?? [];
+  if (first === undefined) throw new HostError('persistence-unavailable', `${main} cannot be read`);
+  return read(main, first.text, 0);
+}
+
+/**
+ * Where nft looks for an included file: an absolute path as it is, "./" and
+ * "../" from where the service runs it (/), any other relative path in its
+ * include directory, /etc.
+ */
+function includePath(path: string): string {
+  if (path.startsWith('/')) return path;
+  if (path.startsWith('./') || path.startsWith('../')) return posix.resolve('/', path);
+  return `/etc/${path}`;
+}
+
+/** The files each pattern matches, sorted as nft's glob sorts them, with their content; read as root. */
+async function readFiles(access: NftAccess, patterns: readonly string[]): Promise<Map<string, { path: string; text: string }[]>> {
+  const script = [
+    'LC_ALL=C; export LC_ALL',
+    'for p in "$@"; do',
+    "\tprintf 'P\\0%s\\0' \"$p\"",
+    '\tIFS=',
+    '\tfor f in $p; do',
+    '\t\t[ -f "$f" ] || continue',
+    "\t\tprintf 'F\\0%s\\0' \"$f\"; cat -- \"$f\"; printf '\\0'",
+    '\tdone',
+    'done',
+  ].join('\n');
+  const read = await runAsRoot(access, ['sh', '-c', script, 'sh', ...patterns]);
+  if (read.exitCode !== 0) throw new HostError('command-failed', read.stderr.trim() || `reading ${patterns.join(', ')} failed with code ${read.exitCode}`);
+  const parts = read.stdout.split('\0');
+  const files = new Map<string, { path: string; text: string }[]>();
+  let pattern = '';
+  for (let at = 0; at < parts.length - 1; ) {
+    if (parts[at] === 'P') {
+      pattern = parts[at + 1]!;
+      files.set(pattern, []);
+      at += 2;
+    } else if (parts[at] === 'F') {
+      files.get(pattern)!.push({ path: parts[at + 1]!, text: parts[at + 2]! });
+      at += 3;
+    } else {
+      at += 1;
+    }
+  }
+  return files;
+}
+
+/**
+ * Where a table no file defines goes: a file of its own in a directory under
+ * /etc the main configuration includes with a wildcard,
+ * `include "/etc/nftables.d/*.nft"`; else the end of the main file.
+ */
+function newTablePlace(config: BootConfig): { kind: 'directory'; directory: string; file: (family: Family, name: string) => string } | { kind: 'main' } {
+  for (const include of includesOf(config.root.text, config.root.statements)) {
+    const pattern = includePath(include.path);
+    const directory = posix.dirname(pattern);
+    const base = posix.basename(pattern);
+    // Configuration lives in /etc; Alpine also includes /var/lib/nftables, where its service saves the state it dumps.
+    if (directory === OLD_DIRECTORY || !directory.startsWith('/etc/') || /[*?[]/.test(directory)) continue;
+    const match = /^([^*?[]*)\*([^*?[]*)$/.exec(base);
+    if (match === null) continue;
+    return { kind: 'directory', directory, file: (family, name) => `${directory}/${match[1]}${tableFileName(family, name).replace(/\.nft$/, '')}${match[2]}` };
+  }
+  return { kind: 'main' };
+}
+
+/** What hopdeck needs to know about a change to save it: the table, and for elements what came and went. */
+export interface PersistInput {
+  table: DeploymentTable;
+  elements?: { add: readonly string[]; remove: readonly string[] };
+}
+
+/** What planning keeps for writing: each table's live shape before the change, and what each file was. */
+export interface PersistBasis {
+  shapes: Map<string, string | undefined>;
+  files: Map<string, string>;
+}
+
+/**
+ * How saving the change would go, for the review before it is applied. The
+ * shapes of the live tables are taken now, before the change: writing
+ * compares the files with them.
+ */
+export async function planPersist(target: PersistTarget, inputs: readonly PersistInput[]): Promise<{ plan: PersistPlan; basis: PersistBasis }> {
+  const located = await bootConfig(target);
+  const basis: PersistBasis = { shapes: new Map(), files: new Map() };
+  if (located.config === undefined) {
+    return { plan: { mainConfig: located.mainConfig, tables: [], ...(located.problem !== undefined && { problem: located.problem }) }, basis };
+  }
+  const config = located.config;
+  for (const [path, file] of config.files) basis.files.set(path, file.text);
+  const json = await liveJson(target.access);
+  for (const { table } of inputs) basis.shapes.set(tableKey(table.family, table.name), tableShape(json, table.family, table.name));
+  const work = await planTables(target, config, inputs, basis, {}, 'preview');
+  return { plan: { mainConfig: config.main, tables: work.tables }, basis };
+}
+
+/**
+ * Saves a kept change for boot as planned, with the user's choices for the
+ * tables that could not be changed in place. If a file changed since the
+ * plan, nothing is written: what the review showed would no longer be true.
+ */
+export async function persistChange(target: PersistTarget, inputs: readonly PersistInput[], basis: PersistBasis, choices: PersistChoices): Promise<PersistResult> {
+  const result: PersistResult = { written: [], removed: [], skipped: [], notManaged: [] };
+  try {
+    const located = await bootConfig(target);
+    if (located.config === undefined) return { ...result, ...(located.problem !== undefined && { problem: located.problem }) };
+    const config = located.config;
+    const changed = [...basis.files].filter(([path, text]) => config.files.get(path)?.text !== text).map(([path]) => path);
+    if (changed.length > 0) {
+      return { ...result, problem: { code: 'persistence-unavailable', detail: `${changed.join(', ')} changed since the change was reviewed, so hopdeck wrote nothing; save the tables from "After a reboot"` } };
+    }
+    const work = await planTables(target, config, inputs, basis, choices, 'write');
+    for (const table of work.tables) {
+      const label = `${table.family} ${table.name}`;
+      if (table.notManaged === true) result.notManaged.push(label);
+      else if (table.how === 'none' && table.problem === undefined) {
+        if (table.choice !== undefined) result.skipped.push(label);
       }
     }
-    await noteMainConfig(target);
+    const problems = work.tables.filter((table) => table.problem !== undefined);
+    const written = await writeFiles(target, config, work.texts);
+    return {
+      ...result,
+      written: written.written,
+      removed: written.removed,
+      backups: written.backups,
+      ...(problems.length > 0 && { problem: { code: problems[0]!.problem!.code, detail: problems.map((table) => `${table.family} ${table.name}: ${table.problem!.detail}`).join('\n') } }),
+    };
   } catch (error) {
-    const code = error instanceof HostError ? error.code : 'command-failed';
-    return { ...result, problem: { code, detail: error instanceof HostError ? error.detail : String(error) } };
+    return { ...result, problem: { code: error instanceof HostError ? error.code : 'command-failed', detail: error instanceof HostError ? error.detail : String(error) } };
   }
-  return result;
-}
-
-/** Saves every managed table and drops files of tables no longer managed. */
-export async function saveAll(target: PersistTarget): Promise<PersistResult> {
-  const status = await persistenceStatus(target);
-  if (status.problem !== undefined) return { written: [], removed: [], notManaged: [], problem: status.problem };
-  const result = await persistTables(target, status.tables.filter((table) => table.state !== 'orphaned'));
-  for (const table of status.tables.filter((entry) => entry.state === 'orphaned')) {
-    if (await removeAsRoot(target.access, table.file)) result.removed.push(table.file);
-  }
-  if (result.problem === undefined && status.tables.some((entry) => entry.state === 'orphaned')) {
-    try {
-      await noteMainConfig(target);
-    } catch (error) {
-      return { ...result, problem: { code: error instanceof HostError ? error.code : 'command-failed', detail: error instanceof HostError ? error.detail : String(error) } };
-    }
-  }
-  return result;
 }
 
 /**
- * Adds the include line to the main configuration, keeping a dated copy of the
- * file. If nft then rejects the configuration, the copy is put back.
+ * Writes one table as it is live into the files: in place of its block when
+ * a file defines it, else where new tables go. For a table whose file says
+ * something else, chosen in "After a reboot".
  */
-export async function addInclude(target: PersistTarget): Promise<void> {
-  const status = await persistenceStatus(target);
-  if (status.problem !== undefined) throw new HostError(status.problem.code, status.problem.detail);
-  if (status.mainConfig === undefined) {
-    throw new HostError('persistence-unavailable', 'no configuration that loads nftables at boot was found on this host');
+export async function saveTable(target: PersistTarget, family: Family, name: string): Promise<PersistResult> {
+  const result: PersistResult = { written: [], removed: [], skipped: [], notManaged: [] };
+  const located = await bootConfig(target);
+  if (located.config === undefined) return { ...result, ...(located.problem !== undefined && { problem: located.problem }) };
+  const config = located.config;
+  const listing = await liveListing(target.access);
+  const text = tableText(listing, family, name);
+  if (text === undefined) return { ...result, problem: { code: 'table-not-editable', detail: `${family} ${name} does not exist` } };
+  const texts = new Map<string, string | undefined>();
+  const site = findTableInConfig(config.root, family, name);
+  if (site.problem !== undefined) return { ...result, problem: { code: 'persistence-unavailable', detail: site.problem } };
+  if (site.file !== undefined && site.statement !== undefined) texts.set(site.file.path, replaceTableInFile(site.file.text, site.statement, normalizedTable(text)));
+  else {
+    const placed = place(config, family, name, normalizedTable(text), texts);
+    if (placed.problem !== undefined) return { ...result, problem: { code: 'persistence-unavailable', detail: placed.problem } };
   }
-  if (status.includePresent) return;
+  return { ...result, ...(await writeFiles(target, config, texts)) };
+}
 
-  const script = [
-    'set -e',
-    'main="$1"',
-    'backup="$main.hopdeck-backup-$(date +%Y%m%d%H%M%S)"',
-    'cp -p "$main" "$backup"',
-    `printf '\\n# Added by hopdeck: the tables it manages are in %s; loaded here, they replace definitions of the same tables above.\\n%s\\n' "$2" "$3" >> "$main"`,
-    'umask 077',
-    'mkdir -p "$2"',
-    'chmod 700 "$(dirname "$2")" "$2"',
-    'echo "$backup"',
-  ].join('\n');
-  const added = await runAsRoot(target.access, ['sh', '-c', script, 'sh', status.mainConfig, status.directory, status.includeLine]);
-  if (added.exitCode !== 0) throw new HostError('command-failed', added.stderr.trim());
-  const backup = added.stdout.trim();
+interface TablesWork {
+  tables: PersistPlanTable[];
+  /** Each file's new text; undefined to remove the file. */
+  texts: Map<string, string | undefined>;
+}
 
-  const check = await runNft(target.access, ['-c', '-f', status.mainConfig]);
-  if (check.exitCode !== 0) {
-    await runAsRoot(target.access, ['cp', '-p', backup, status.mainConfig]);
-    throw new HostError('include-rejected', `nft rejected ${status.mainConfig} with the include, so the previous file is back. nft said: ${check.stderr.trim()}`);
+/** Plans (and, to write, computes) what each table does to the files. */
+async function planTables(target: PersistTarget, config: BootConfig, inputs: readonly PersistInput[], basis: PersistBasis, choices: PersistChoices, mode: 'preview' | 'write'): Promise<TablesWork> {
+  const texts = new Map<string, string | undefined>();
+  const current = (path: string) => (texts.has(path) ? texts.get(path) : config.files.get(path)?.text);
+  const tables: PersistPlanTable[] = [];
+  const live = mode === 'write' ? await liveListing(target.access) : undefined;
+
+  for (const { table, elements } of inputs) {
+    const { family, name } = table;
+    const key = `${family} ${name}`;
+    const entry: PersistPlanTable = { family, name, how: 'none', diff: [] };
+    tables.push(entry);
+    const site = findTableInConfig(config.root, family, name);
+    const managed = table.action === 'delete' || table.action === 'elements' ? hasMarker(table.before) : table.action === 'adopt' || hasMarker(table.after);
+    if (!managed) {
+      entry.notManaged = true;
+      continue;
+    }
+    if (site.problem !== undefined) {
+      entry.problem = { code: 'persistence-unavailable', detail: site.problem };
+      continue;
+    }
+
+    // The table as it should load at boot: the definition, or for elements the table as it is now.
+    const listed = table.action === 'elements' ? (live === undefined ? table.before : tableText(live, family, name)) : table.after;
+    const after = listed === undefined ? undefined : normalizedTable(listed);
+
+    if (site.file === undefined || site.statement === undefined) {
+      if (after === undefined) continue;
+      const placed = place(config, family, name, after, texts);
+      if (placed.problem !== undefined) entry.problem = { code: 'persistence-unavailable', detail: placed.problem };
+      else Object.assign(entry, { how: placed.how, file: placed.file, diff: diffLines(placed.before, placed.after) });
+      continue;
+    }
+
+    const path = site.file.path;
+    const text = current(path)!;
+    const statement = tableIn(text, family, name);
+    if (statement === undefined) {
+      entry.problem = { code: 'persistence-unavailable', detail: `${key} is no longer where it was in ${path}` };
+      continue;
+    }
+    entry.file = path;
+    if (after === undefined) {
+      const removed = removeTableFromFile(text, statement);
+      Object.assign(entry, { how: 'remove', diff: diffLines(text, removed) });
+      // A file of its own that holds nothing else goes with it; the main file stays.
+      texts.set(path, path !== config.main && parseNft(removed).length === 0 ? undefined : removed);
+      continue;
+    }
+
+    const defines = definesBefore(config.root, { file: site.file, statement: site.statement });
+    const inPlace = await changeInPlace(target, text, statement, table, after, elements, defines, basis.shapes.get(tableKey(family, name)));
+    if (inPlace.text !== undefined) {
+      Object.assign(entry, { how: 'in-place', diff: diffLines(text, inPlace.text) });
+      texts.set(path, inPlace.text);
+      continue;
+    }
+    const whole = replaceTableInFile(text, statement, after);
+    entry.choice = inPlace.choice;
+    entry.diff = diffLines(text, whole);
+    if (choices[key] === 'whole') {
+      entry.how = 'whole';
+      texts.set(path, whole);
+    }
   }
-  // Tables saved before the include came now replace their definitions above it.
-  await noteMainConfig(target);
+  return { tables, texts };
+}
+
+/**
+ * The file with the table changed in place, or why it cannot be: the file's
+ * table is not the live one as it was before the change (`baseShape`), the
+ * change cannot be made there, or what hopdeck would write would load as
+ * something else than `after`. Copies of the table are loaded dormant to
+ * tell.
+ */
+async function changeInPlace(
+  target: PersistTarget,
+  text: string,
+  statement: NftStatement,
+  table: DeploymentTable,
+  after: string,
+  elements: PersistInput['elements'],
+  defines: readonly string[],
+  baseShape: string | undefined,
+): Promise<{ text?: string; choice?: NonNullable<PersistPlanTable['choice']> }> {
+  const { family, name } = table;
+  const before = table.before;
+  if (before === undefined || baseShape === undefined) {
+    return { choice: { reason: 'not-in-place', detail: `${family} ${name} was not live before the change, so hopdeck cannot tell which of the file's rules is which` } };
+  }
+  const copies = await dormantShapes(target, [
+    { family, script: (name_) => dormantCopy(text, statement, family, name_, defines) },
+  ]);
+  const file = copies[0]!;
+  if (file.error !== undefined) return { choice: { reason: 'not-in-place', detail: `nft could not load the table as the file defines it: ${file.error}` } };
+  if (file.shape !== baseShape || !ownLinesMatch(text, statement, before, family, name)) {
+    const written = file.listing === undefined ? '' : normalizedTable(fromCopy(file.listing, family, name));
+    // Blank lines tell nothing here; nft puts one after a copy's flags.
+    const lines = (text: string) => text.split('\n').filter((line) => line.trim() !== '').join('\n');
+    return { choice: { reason: 'differs', detail: `the file defines ${family} ${name} other than it was live`, differences: diffLines(lines(written), lines(normalizedTable(before))) } };
+  }
+
+  const edited: FileEdit =
+    table.action === 'elements' && table.set !== undefined && elements !== undefined
+      ? editElementsInFile(text, statement, table.set.kind, table.set.name, elements.add, elements.remove)
+      : editTableInFile(text, statement, family, name, normalizedTable(before), after);
+  if (edited.text === undefined) return { choice: { reason: 'not-in-place', detail: edited.problem } };
+
+  // What the edited file defines must be the new table exactly.
+  const planned = tableIn(edited.text, family, name);
+  if (planned === undefined) return { choice: { reason: 'not-in-place', detail: 'the table was lost in the edit' } };
+  const [check, wanted] = await dormantShapes(target, [
+    { family, script: (name_) => dormantCopy(edited.text, planned, family, name_, defines) },
+    ...(table.action === 'elements' || table.action === 'adopt' ? [] : [{ family, script: (name_: string) => dormantCopy(after, tableIn(after, family, name, true)!, family, name_, defines) }]),
+  ]);
+  const wantedShape = wanted === undefined ? baseShape : wanted.shape;
+  if (check!.error !== undefined || check!.shape !== wantedShape || !ownLinesMatch(edited.text, planned, after, family, name)) {
+    return { choice: { reason: 'not-in-place', detail: `the file as hopdeck would change it would not load as the new table${check!.error === undefined ? '' : `: ${check!.error}`}` } };
+  }
+  return { text: edited.text };
+}
+
+/** A table no file defines, added where new tables go; the texts are updated. */
+function place(
+  config: BootConfig,
+  family: Family,
+  name: string,
+  after: string,
+  texts: Map<string, string | undefined>,
+): { how: 'new-file' | 'append'; file: string; before: string; after: string; problem?: undefined } | { problem: string } {
+  const where = newTablePlace(config);
+  const path = where.kind === 'directory' ? where.file(family, name) : config.main;
+  const existing = texts.has(path) ? texts.get(path) : config.files.get(path)?.text;
+  if (existing !== undefined && tableIn(existing, family, name, true) !== undefined) return { problem: `${path} already has a block for ${family} ${name}` };
+  const text = appendTable(existing ?? '', after);
+  texts.set(path, text);
+  return { how: where.kind === 'directory' && existing === undefined ? 'new-file' : 'append', file: path, before: existing ?? '', after: text };
+}
+
+/** The block of a table in a file's text; with `any`, an empty one too. */
+function tableIn(text: string, family: Family, name: string, any = false): NftStatement | undefined {
+  return parseNft(text).find((statement) => {
+    const table = tableOf(text, statement);
+    return table?.family === family && table.name === name && (any || statement.block!.body.length > 0);
+  });
+}
+
+/** A dormant copy's listing under the table's own name, without the copy's flag. */
+function fromCopy(listing: string, family: Family, name: string): string {
+  const [, ...rest] = listing.split('\n');
+  return [`table ${family} ${nftName(name)} {`, ...rest.filter((line) => line !== '\tflags dormant')].join('\n');
+}
+
+function hasMarker(definition: string | undefined): boolean {
+  return definition !== undefined && definition.split('\n').some((line) => line.startsWith(`\tcomment "${MANAGED_COMMENT}`));
+}
+
+/**
+ * Loads each script, which defines one table under the name it is given, as
+ * a dormant copy that filters nothing; reads back what nft made of it, its
+ * shape and listing; then removes the copies again.
+ */
+async function dormantShapes(
+  target: PersistTarget,
+  copies: readonly { family: Family; script: (name: string) => string }[],
+): Promise<{ shape?: string; listing?: string; error?: string }[]> {
+  const names = copies.map(() => `${CHECK_TABLE_PREFIX}${randomBytes(4).toString('hex')}`);
+  const files = await userTemporaries(target, copies.map((copy, index) => copy.script(names[index]!)));
+  const loaded: number[] = [];
+  const results: { shape?: string; listing?: string; error?: string }[] = copies.map(() => ({}));
+  try {
+    for (const [index, path] of files.entries()) {
+      const run = await runNft(target.access, ['-f', path]);
+      if (run.exitCode === 0) loaded.push(index);
+      else results[index]!.error = run.stderr.trim() || `nft exited with code ${run.exitCode}`;
+    }
+    if (loaded.length > 0) {
+      const json = await liveJson(target.access);
+      const listing = await liveListing(target.access);
+      for (const index of loaded) {
+        const family = copies[index]!.family;
+        results[index]!.shape = tableShape(json, family, names[index]!);
+        results[index]!.listing = tableText(listing, family, names[index]!);
+      }
+    }
+  } finally {
+    for (const index of loaded) await runNft(target.access, ['delete', 'table', copies[index]!.family, names[index]!]).catch(() => undefined);
+    await removeTemporaries(target, files);
+  }
+  return results;
+}
+
+async function liveJson(access: NftAccess): Promise<unknown> {
+  const json = await runNft(access, ['-j', 'list', 'ruleset']);
+  if (json.exitCode !== 0) throw new HostError('command-failed', json.stderr.trim());
+  return JSON.parse(json.stdout);
+}
+
+async function liveListing(access: NftAccess): Promise<string> {
+  const listing = await runNft(access, ['list', 'ruleset']);
+  if (listing.exitCode !== 0) throw new HostError('command-failed', listing.stderr.trim());
+  return listing.stdout;
+}
+
+/**
+ * Writes the files: each over itself, so it keeps its mode, owner and SELinux
+ * label, after a dated copy in hopdeck's state directory; new files as root's
+ * alone. nft then checks the whole configuration; if it refuses it, every
+ * file is put back as it was.
+ */
+async function writeFiles(target: PersistTarget, config: BootConfig, texts: Map<string, string | undefined>): Promise<{ written: string[]; removed: string[]; backups: string[] }> {
+  const changes = [...texts].filter(([path, text]) => config.files.get(path)?.text !== text);
+  if (changes.length === 0) return { written: [], removed: [], backups: [] };
+  const before = await runNft(target.access, ['-c', '-f', config.main]);
+  if (before.exitCode !== 0) {
+    throw new HostError('persistence-unavailable', `nft -c already rejects ${config.main} as it is, so hopdeck will not change it. nft said: ${before.stderr.trim()}`);
+  }
+
+  const backupDirectory = `${platform(target.facts.platform).stateDir}/firewall/backups`;
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-');
+  const done: { path: string; backup: string | undefined }[] = [];
+  const written: string[] = [];
+  const removed: string[] = [];
+  try {
+    for (const [path, text] of changes) {
+      const exists = config.files.has(path);
+      // backups/20261205-094325/etc/nftables.conf: one directory a write, the paths as they are.
+      const backup = exists ? `${backupDirectory}/${stamp}${path}` : undefined;
+      if (backup !== undefined) {
+        const copied = await runAsRoot(target.access, ['sh', '-c', 'umask 077; mkdir -p "$(dirname "$2")" && chmod 700 "$3" && cp -p -- "$1" "$2"', 'sh', path, backup, backupDirectory]);
+        if (copied.exitCode !== 0) throw new HostError('command-failed', copied.stderr.trim() || `copying ${path} failed`);
+      }
+      done.push({ path, backup });
+      if (text === undefined) {
+        await removeFile(target.access, path);
+        removed.push(path);
+      } else {
+        if (exists) await writeOver(target, path, text);
+        else await copyAsRoot(target, text, path);
+        written.push(path);
+      }
+    }
+    const check = await runNft(target.access, ['-c', '-f', config.main]);
+    if (check.exitCode !== 0) throw new HostError('boot-config-rejected', `nft -c rejected ${config.main} as hopdeck changed it, so every file is back as it was. nft said: ${check.stderr.trim()}`);
+  } catch (error) {
+    for (const { path, backup } of done.reverse()) {
+      if (backup === undefined) await removeFile(target.access, path).catch(() => undefined);
+      else await runAsRoot(target.access, ['sh', '-c', 'cat -- "$1" > "$2"', 'sh', backup, path]).catch(() => undefined);
+    }
+    throw error;
+  }
+  await runAsRoot(target.access, ['sh', '-c', `cd "$1" 2>/dev/null && ls -1 | sort -r | tail -n +${BACKUPS_KEPT + 1} | while read -r d; do rm -rf -- "$d"; done`, 'sh', backupDirectory]).catch(() => undefined);
+  return { written, removed, backups: done.flatMap(({ backup }) => (backup === undefined ? [] : [backup])) };
+}
+
+/** Writes content over an existing file through a checked copy, keeping the file's mode, owner and label. */
+async function writeOver(target: PersistTarget, path: string, content: string): Promise<void> {
+  const [source] = await userTemporaries(target, [content]);
+  const script = [VERIFIED_COPY, 'set -e', 'copy "$2" "$3" "$1.hopdeck-new"', 'cat "$1.hopdeck-new" > "$1"', 'rm -f "$1.hopdeck-new"'].join('\n');
+  const written = await runAsRoot(target.access, ['sh', '-c', script, 'sh', path, source!, sha256(content)]);
+  await removeTemporaries(target, [source!]);
+  if (written.exitCode !== 0) throw new HostError('command-failed', written.stderr.trim() || `writing ${path} failed with code ${written.exitCode}`);
+}
+
+async function removeFile(access: NftAccess, path: string): Promise<void> {
+  const removed = await runAsRoot(access, ['rm', '-f', '--', path]);
+  if (removed.exitCode !== 0) throw new HostError('command-failed', removed.stderr.trim());
+}
+
+/** Whether saving is possible at all, and how each managed table stands in the files. */
+export async function persistenceStatus(target: PersistTarget): Promise<PersistenceStatus> {
+  const located = await bootConfig(target);
+  const base = { mainConfig: located.mainConfig, source: located.source, serviceEnabled: located.serviceEnabled, newTables: undefined, tables: [] as PersistedTable[] };
+  if (located.config === undefined) return { ...base, ...(located.problem !== undefined && { problem: located.problem }) };
+  const config = located.config;
+  const where = newTablePlace(config);
+  const json = await liveJson(target.access);
+  const listing = await liveListing(target.access);
+  const ruleset = withTableComments(parseRuleset(json), parseListing(listing));
+
+  const tables: PersistedTable[] = [];
+  for (const { table } of ruleset.tables.filter((node) => isManaged(node.table))) {
+    const { family, name } = table;
+    const site = findTableInConfig(config.root, family, name);
+    const at = site.file === undefined || site.statement === undefined ? {} : { file: site.file.path, line: site.file.text.slice(0, site.statement.start).split('\n').length };
+    if (site.problem !== undefined) {
+      tables.push({ family, name, ...at, state: 'unclear', detail: site.problem });
+      continue;
+    }
+    if (site.file === undefined || site.statement === undefined) {
+      tables.push({ family, name, state: 'missing' });
+      continue;
+    }
+    const text = tableText(listing, family, name) ?? '';
+    const defines = definesBefore(config.root, { file: site.file, statement: site.statement });
+    const [copy] = await dormantShapes(target, [{ family, script: (name_) => dormantCopy(site.file!.text, site.statement!, family, name_, defines) }]);
+    if (copy!.error !== undefined) {
+      tables.push({ family, name, ...at, state: 'unclear', detail: `nft could not load the table as the file defines it: ${copy!.error}` });
+      continue;
+    }
+    const same = copy!.shape === tableShape(json, family, name) && ownLinesMatch(site.file.text, site.statement, text, family, name);
+    tables.push({ family, name, ...at, state: same ? 'saved' : 'differs' });
+  }
+  return { ...base, newTables: where.kind === 'directory' ? { kind: 'directory', directory: where.directory } : { kind: 'main' }, tables };
 }
 
 export async function enableService(target: PersistTarget): Promise<void> {
@@ -233,8 +620,7 @@ async function unavailableReason(target: PersistTarget): Promise<{ code: 'persis
     return undefined;
   } catch (error) {
     if (error instanceof HostError && error.code === 'sudo-not-allowed') {
-      const directory = bootDirectory(platform(target.facts.platform));
-      return { code: 'persistence-unavailable', detail: `sudo allows only nft here, and saving files in ${directory} needs root. ${error.detail}` };
+      return { code: 'persistence-unavailable', detail: `sudo allows only nft here, and the files nft loads at boot need root to change. ${error.detail}` };
     }
     throw error;
   }
@@ -254,103 +640,3 @@ async function findMainConfig(target: PersistTarget): Promise<Pick<PersistenceSt
   const path = found.stdout.trim();
   return found.exitCode === 0 && path !== '' ? { mainConfig: path, source: 'guess', serviceEnabled: undefined } : { mainConfig: undefined, source: 'none', serviceEnabled: undefined };
 }
-
-/** Live tables that carry the hopdeck marker, with their listing. */
-async function managedTables(access: NftAccess): Promise<{ family: Family; name: string; text: string }[]> {
-  const json = await runNft(access, ['-j', 'list', 'ruleset']);
-  if (json.exitCode !== 0) throw new HostError('command-failed', json.stderr.trim());
-  const listing = await runNft(access, ['list', 'ruleset']);
-  if (listing.exitCode !== 0) throw new HostError('command-failed', listing.stderr.trim());
-  // The managed marker is the table's comment, which older nft prints only as text.
-  const ruleset = withTableComments(parseRuleset(JSON.parse(json.stdout)), parseListing(listing.stdout));
-  return ruleset.tables
-    .filter((node) => isManaged(node.table))
-    .flatMap(({ table }) => {
-      const text = tableText(listing.stdout, table.family, table.name);
-      return text === undefined ? [] : [{ family: table.family, name: table.name, text }];
-    });
-}
-
-function definesTable(main: string, family: Family, name: string): boolean {
-  return main.split('\n').some((line) => tableLine(family, name).test(line));
-}
-
-/** The line that opens a table's definition: "table inet filter {". */
-function tableLine(family: Family, name: string): RegExp {
-  const names = [name, JSON.stringify(name)].map((candidate) => candidate.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  return new RegExp(`^\\s*table\\s+${family}\\s+(?:${names.join('|')})\\s*\\{`);
-}
-
-/**
- * Brings hopdeck's notes in the main configuration in line with what loads
- * at boot: one above each table defined there whose definition hopdeck's
- * file replaces. Without the include, hopdeck's files do not load, so it
- * notes nothing. Writes only when the notes change.
- */
-async function noteMainConfig(target: PersistTarget): Promise<void> {
-  const status = await persistenceStatus(target);
-  if (status.problem !== undefined || status.mainConfig === undefined || !status.includePresent) return;
-  const main = await readAsRoot(target.access, status.mainConfig);
-  // A file there (saved, or not up to date) replaces the definition at boot; without one, the definition loads.
-  const replaced = status.tables.filter((table) => table.alsoInMainConfig && (table.state === 'saved' || table.state === 'differs'));
-  const noted = withTableNotes(main, status.includeLine, replaced);
-  if (noted !== main) await rewriteMainConfig(target, status.mainConfig, noted);
-}
-
-/**
- * Writes the main configuration over itself, so it keeps its mode, owner
- * and SELinux label, after a dated copy; puts the copy back if nft then
- * rejects it. The content gets in as copyAsRoot() puts it.
- */
-async function rewriteMainConfig(target: PersistTarget, main: string, content: string): Promise<void> {
-  const [source] = await userTemporaries(target, [content]);
-  const script = [
-    VERIFIED_COPY,
-    'set -e',
-    'backup="$1.hopdeck-backup-$(date +%Y%m%d%H%M%S)"',
-    'cp -p "$1" "$backup"',
-    'copy "$2" "$3" "$1.hopdeck-new"',
-    'cat "$1.hopdeck-new" > "$1"',
-    'rm -f "$1.hopdeck-new"',
-    'echo "$backup"',
-  ].join('\n');
-  const written = await runAsRoot(target.access, ['sh', '-c', script, 'sh', main, source!, sha256(content)]);
-  await removeTemporaries(target, [source!]);
-  if (written.exitCode !== 0) throw new HostError('command-failed', written.stderr.trim() || `rewriting ${main} failed with code ${written.exitCode}`);
-  const backup = written.stdout.trim();
-  const check = await runNft(target.access, ['-c', '-f', main]);
-  if (check.exitCode !== 0) {
-    await runAsRoot(target.access, ['sh', '-c', 'cat "$1" > "$2"', 'sh', backup, main]);
-    throw new HostError('command-failed', `nft rejected ${main} with hopdeck's notes, so the previous file is back. nft said: ${check.stderr.trim()}`);
-  }
-}
-
-async function readAsRoot(access: NftAccess, path: string): Promise<string> {
-  const read = await runAsRoot(access, ['cat', path]);
-  if (read.exitCode !== 0) throw new HostError('command-failed', read.stderr.trim());
-  return read.stdout;
-}
-
-/** Every .nft file in the boot directory with its content. */
-async function readBootFiles(access: NftAccess, directory: string): Promise<Map<string, string>> {
-  const script = `for f in "$1"/*.nft; do [ -f "$f" ] || continue; printf '%s\\0' "$f"; cat "$f"; printf '\\0'; done`;
-  const read = await runAsRoot(access, ['sh', '-c', script, 'sh', directory]);
-  if (read.exitCode !== 0) throw new HostError('command-failed', read.stderr.trim());
-  const parts = read.stdout.split('\0');
-  const files = new Map<string, string>();
-  for (let index = 0; index + 1 < parts.length; index += 2) files.set(parts[index]!, parts[index + 1]!);
-  return files;
-}
-
-/** Writes a boot file through a copy root checks against the content's SHA-256, see copyAsRoot(). */
-async function writeAsRoot(target: PersistTarget, path: string, content: string): Promise<void> {
-  await copyAsRoot(target, content, path);
-}
-
-async function removeAsRoot(access: NftAccess, path: string): Promise<boolean> {
-  const removed = await runAsRoot(access, ['sh', '-c', 'test -e "$1" || exit 3; rm -f "$1"', 'sh', path]);
-  if (removed.exitCode === 3) return false;
-  if (removed.exitCode !== 0) throw new HostError('command-failed', removed.stderr.trim());
-  return true;
-}
-

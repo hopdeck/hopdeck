@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { HISTORY_MAX_BYTES, RSA_BITS, validMaxBytes, type Family, type KeyUse, type TableChange, type TraceFilter, type UciChange, type UciValue } from '@hopdeck/core';
+import { HISTORY_MAX_BYTES, RSA_BITS, validMaxBytes, type Family, type KeyUse, type PersistChoices, type TableChange, type TraceFilter, type UciChange, type UciValue } from '@hopdeck/core';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HostError } from './hosts/errors.ts';
 import { HostStateError, InvalidHostError, type HostManager } from './hosts/manager.ts';
@@ -188,9 +188,15 @@ const ROUTES: Route[] = [
   },
   {
     method: 'POST',
-    pattern: /^\/api\/hosts\/([^/]+)\/persistence\/(save|include|service)$/,
-    async handle(_req, [id, action], ctx) {
-      const done = found(await ctx.hosts.persist(id!, action as 'save' | 'include' | 'service'));
+    pattern: /^\/api\/hosts\/([^/]+)\/persistence\/(save|service)$/,
+    async handle(req, [id, action], ctx) {
+      let table: { family: Family; name: string } | undefined;
+      if (action === 'save') {
+        const body = asObject(await readJson(req));
+        if (!FAMILIES.includes(body['family'] as Family) || typeof body['name'] !== 'string' || body['name'] === '') throw new ApiError(400, 'invalid-body', 'family and name must name a table');
+        table = { family: body['family'] as Family, name: body['name'] };
+      }
+      const done = found(await ctx.hosts.persist(id!, action as 'save' | 'service', table));
       return { body: { persistence: done.status, ...(done.result && { result: done.result }) } };
     },
   },
@@ -241,8 +247,11 @@ const ROUTES: Route[] = [
   {
     method: 'POST',
     pattern: /^\/api\/deployments\/([^/]+)\/(apply|confirm|rollback|discard)$/,
-    async handle(_req, [id, action], ctx) {
-      const deployment = await ctx.hosts.deployment(id!, action as 'apply' | 'confirm' | 'rollback' | 'discard');
+    async handle(req, [id, action], ctx) {
+      // Keeping a change may say what to do with tables hopdeck cannot save in place.
+      const raw = action === 'confirm' ? await readJson(req, undefined, { optional: true }) : undefined;
+      const body = raw === undefined ? {} : asObject(raw);
+      const deployment = await ctx.hosts.deployment(id!, action as 'apply' | 'confirm' | 'rollback' | 'discard', persistChoices(body['persist']));
       return { body: { deployment: foundDeployment(deployment) } };
     },
   },
@@ -478,7 +487,7 @@ function hostErrorStatus(error: HostError): number {
     case 'rollback-unavailable':
     case 'deployment-state':
     case 'persistence-unavailable':
-    case 'include-rejected':
+    case 'boot-config-rejected':
       return 409;
     case 'table-not-editable':
       return 403;
@@ -667,6 +676,16 @@ function lifetime(seconds: unknown): number | undefined {
 function keyUse(use: unknown): KeyUse {
   if (use === 'hopdeck' || use === 'config') return use;
   throw new ApiError(400, 'invalid-body', 'use must be "hopdeck" or "config"');
+}
+
+/** What to do with tables hopdeck cannot save in place, by "family name": write them whole, or skip them. */
+function persistChoices(value: unknown): PersistChoices {
+  if (value === undefined) return {};
+  const choices = asObject(value);
+  for (const [key, choice] of Object.entries(choices)) {
+    if (!/^\S+ \S/.test(key) || (choice !== 'whole' && choice !== 'skip')) throw new ApiError(400, 'invalid-body', 'persist must map "family name" to "whole" or "skip"');
+  }
+  return choices as PersistChoices;
 }
 
 function asObject(value: unknown): Record<string, unknown> {
