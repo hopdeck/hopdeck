@@ -27,11 +27,16 @@ export interface RuleCommands {
  * when anything but rules differs (chains, their type or policy, sets, maps,
  * objects, the table's comment): then the table has to be replaced whole.
  * Counter values and expiry do not count as differences.
+ *
+ * `shown` is the table as the editor showed it, when it showed the rules as
+ * a file writes them (with its variables) and they are the live ones, rule
+ * for rule: a rule the same as shown is left alone.
  */
-export function ruleCommands(family: Family, name: string, annotated: string, definition: string): RuleCommands | undefined {
+export function ruleCommands(family: Family, name: string, annotated: string, definition: string, shown?: string): RuleCommands | undefined {
   const before = editableTable(annotated, family, name);
   const after = definitionTable(definition, family, name);
   if (before === undefined || after === undefined || skeleton(before) !== skeleton(after)) return undefined;
+  const seen = shown === undefined ? undefined : definitionTable(shown, family, name);
 
   const table = `${family} ${nftName(name)}`;
   const result: RuleCommands = { script: '', added: 0, removed: 0, replaced: 0 };
@@ -41,12 +46,14 @@ export function ruleCommands(family: Family, name: string, annotated: string, de
     const old = chain.rules;
     if (old.some((rule) => rule.handle === undefined)) return undefined;
     const next = afterChains[index]!.rules.map((rule) => rule.text);
+    const showed = seen === undefined ? undefined : chains(seen).find((candidate) => candidate.name === chain.name)?.rules;
+    const compared = showed !== undefined && showed.length === old.length ? showed.map((rule) => rule.text) : old.map((rule) => rule.text);
     // In a block ";" only separates statements; on a command line it would start another command.
     if (next.some((rule) => rule.replace(/"[^"]*"/g, '""').includes(';'))) return undefined;
     const target = `${table} ${nftName(chain.name)}`;
 
     // Walk a line diff of the rules; a hunk is a run of changes between unchanged rules.
-    const diff = diffLines(joined(old.map((rule) => rule.text)), joined(next));
+    const diff = diffLines(joined(compared), joined(next));
     let oldIndex = 0;
     let newIndex = 0;
     let removed: number[] = [];

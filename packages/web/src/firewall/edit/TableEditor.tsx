@@ -4,13 +4,14 @@
 import type { Family } from '@hopdeck/core';
 import { useEffect, useState } from 'react';
 import { Callout } from '../../components/Callout.tsx';
-import { AlertIcon } from '../../components/icons.tsx';
+import { AlertIcon, InfoIcon } from '../../components/icons.tsx';
 import { Segmented } from '../../components/Segmented.tsx';
 import { useI18n } from '../../i18n/I18nProvider.tsx';
 import { formatBytes } from '../ruleset/model.ts';
 import { CodeEditor } from './CodeEditor.tsx';
 import styles from './Editor.module.css';
 import { definitionErrorLines } from './nft-errors.ts';
+import { Variables } from './RuleDialog.tsx';
 import { definitionOf, type ChainState, type EditorSource, type SetState } from './table-model.ts';
 import { VisualEditor } from './VisualEditor.tsx';
 
@@ -113,6 +114,8 @@ export function TableEditor({ family, name, source, initialMode, draft, onDraft,
         </Callout>
       )}
 
+      {source.file !== undefined && <FileNote file={source.file} />}
+
       {problem !== undefined && (
         <Callout tone="danger" icon={<AlertIcon />} title={t('editor.rejected')} role="alert">
           {errorLines.length > 0 && <p>{t(mode === 'visual' ? 'editor.rejectedRows' : 'editor.rejectedLines')}</p>}
@@ -131,13 +134,27 @@ export function TableEditor({ family, name, source, initialMode, draft, onDraft,
           errorRows={errorRows}
           onChange={setChains}
           onSetsChange={setSets}
+          variables={source.file?.variables ?? []}
         />
       ) : (
         <>
           <p className={styles.note}>{t('editor.textNote')}</p>
+          {(source.file?.variables.length ?? 0) > 0 && <Variables variables={source.file!.variables} />}
           <CodeEditor value={text} onChange={setText} errorLines={errorLines} label={t('editor.textLabel', { table: `${family} ${name}` })} />
         </>
       )}
     </section>
+  );
+}
+
+/** Where the table is defined, and whether the rules shown are written as there. */
+function FileNote({ file }: { file: NonNullable<EditorSource['file']> }) {
+  const { t } = useI18n();
+  const where = `${file.file}:${file.line}`;
+  if (file.rulesShown) return <p className={styles.note}>{t('editor.file.shown', { file: where })}</p>;
+  return (
+    <Callout tone="info" icon={<InfoIcon />} title={t('editor.file.listed', { file: where })}>
+      {file.problem !== undefined && <pre className="details">{file.problem}</pre>}
+    </Callout>
   );
 }

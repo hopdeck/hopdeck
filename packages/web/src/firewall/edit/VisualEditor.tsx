@@ -25,10 +25,12 @@ interface VisualEditorProps {
   errorRows: ReadonlySet<string>;
   onChange(chains: ChainState[]): void;
   onSetsChange(sets: SetState[]): void;
+  /** Variables of the table's file. */
+  variables?: readonly { name: string; value: string }[];
 }
 
 /** The rules of each chain as a grid, MikroTik style. */
-export function VisualEditor({ family, table, chains, sets, counters, counterOf, errorRows, onChange, onSetsChange }: VisualEditorProps) {
+export function VisualEditor({ family, table, chains, sets, counters, counterOf, errorRows, onChange, onSetsChange, variables = [] }: VisualEditorProps) {
   const { t } = useI18n();
   const [editing, setEditing] = useState<{ chain: number; row: number | 'new' } | undefined>();
   const [addingChain, setAddingChain] = useState(false);
@@ -273,6 +275,7 @@ export function VisualEditor({ family, table, chains, sets, counters, counterOf,
         chains={targets.filter((name) => editing === undefined || name !== names[editing.chain])}
         counters={counters}
         sets={setInfos}
+        variables={variables}
         onSave={save}
         onClose={() => setEditing(undefined)}
       />

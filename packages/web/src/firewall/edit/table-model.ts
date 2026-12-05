@@ -12,12 +12,14 @@ import {
   renderTable,
   ruleForm,
   withPolicy,
+  withVariables,
   type BaseChainSpec,
   type EditableBlock,
   type EditableChain,
   type EditableTable,
   type Family,
   type RuleForm,
+  type TableFileSource,
   type TableNode,
 } from '@hopdeck/core';
 import { priorityText, ruleCounter, type RulesetModel } from '../ruleset/model.ts';
@@ -63,6 +65,8 @@ export interface EditorSource {
   /** Named counters of the table. */
   counters: string[];
   counterOf(handle: number): { packets: number; bytes: number } | undefined;
+  /** The file that defines the table, as hopdeck read it: its variables, and whether the rules shown are its. */
+  file?: TableFileSource & { rulesShown: boolean };
 }
 
 /** How a new table starts. */
@@ -76,13 +80,15 @@ let nextKey = 0;
 export const newRowKey = () => `new-${(nextKey += 1)}`;
 
 /** The table as the host has it now; undefined when nft's listing lacks it. */
-export function liveSource(model: RulesetModel, node: TableNode): EditorSource | undefined {
-  const table = editableTable(model.text, node.table.family, node.table.name);
-  if (table === undefined) return undefined;
+export function liveSource(model: RulesetModel, node: TableNode, file?: TableFileSource): EditorSource | undefined {
+  const listed = editableTable(model.text, node.table.family, node.table.name);
+  if (listed === undefined) return undefined;
+  // The rules as the file writes them, with its variables, where the file is the live table rule for rule.
+  const table = file?.rules === undefined ? listed : withFileRules(listed, file.rules);
   const rules = node.chains.flatMap((chain) => chain.rules);
   return {
     table,
-    chains: initialChains(table, node, model),
+    chains: initialChains(table, node, model, listed, file?.variables ?? []),
     sets: table.parts.flatMap((part) =>
       part.kind === 'block' && (part.block.kind === 'set' || part.block.kind === 'map') ? [{ block: part.block, isNew: false }] : [],
     ),
@@ -93,6 +99,19 @@ export function liveSource(model: RulesetModel, node: TableNode): EditorSource |
       const rule = rules.find((candidate) => candidate.handle === handle);
       return rule && ruleCounter(rule, node);
     },
+    ...(file !== undefined && { file: { ...file, rulesShown: table !== listed } }),
+  };
+}
+
+/** The table with each chain's rules as the file writes them, where the file has as many; the handles stay. */
+function withFileRules(table: EditableTable, rules: Record<string, string[]>): EditableTable {
+  const fits = table.parts.every((part) => part.kind !== 'chain' || rules[part.chain.name]?.length === part.chain.rules.length);
+  if (!fits) return table;
+  return {
+    ...table,
+    parts: table.parts.map((part) =>
+      part.kind !== 'chain' ? part : { kind: 'chain', chain: { ...part.chain, rules: part.chain.rules.map((rule, index) => ({ handle: rule.handle, text: rules[part.chain.name]![index]! })) } },
+    ),
   };
 }
 
@@ -147,7 +166,9 @@ export function addedChain(name: string, base: BaseChainSpec | undefined, rows: 
 }
 
 /** The chains of a table with their rules, ready for the visual editor. */
-export function initialChains(table: EditableTable, node: TableNode, model: RulesetModel): ChainState[] {
+export function initialChains(table: EditableTable, node: TableNode, model: RulesetModel, listed: EditableTable = table, variables: readonly { name: string; value: string }[] = []): ChainState[] {
+  // The forms come from the live rules and nft's text of them; a rule written with variables shows them in its form.
+  const printed = new Map(listed.parts.flatMap((part) => (part.kind === 'chain' ? part.chain.rules.map((rule) => [rule.handle, rule.text] as const) : [])));
   return table.parts.flatMap((part) => {
     if (part.kind !== 'chain') return [];
     const json = node.chains.find((chain) => chain.chain.name === part.chain.name);
@@ -161,11 +182,12 @@ export function initialChains(table: EditableTable, node: TableNode, model: Rule
         isNew: false,
         rows: part.chain.rules.map((rule, index) => {
           const live = json?.rules.find((candidate) => candidate.handle === rule.handle);
+          const form = live === undefined ? undefined : ruleForm(live, printed.get(rule.handle) ?? rule.text);
           return {
             key: `h${rule.handle ?? `x${index}`}`,
             handle: rule.handle,
             text: rule.text,
-            form: live === undefined ? undefined : ruleForm(live, rule.text),
+            form: form === undefined || variables.length === 0 ? form : withVariables(form, rule.text, variables),
             status: 'same' as const,
           };
         }),

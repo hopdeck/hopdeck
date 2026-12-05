@@ -9,6 +9,7 @@ import {
   elementProblem,
   isManaged,
   nftName,
+  oneLine,
   parseListing,
   parseRuleset,
   parseSetBlock,
@@ -69,12 +70,24 @@ export interface DeploymentsOptions {
   seconds?: number;
   /** Records what happened, e.g. into the change log. */
   log?: (entry: DeployLogEntry) => void | Promise<void>;
+  /**
+   * The defines a table's definition may use, from the file that defines the
+   * table, and whether `shown` (the table as the editor showed it) is the
+   * live one rule for rule.
+   */
+  fileContext?: (target: DeployTarget, family: Family, name: string, shown: string | undefined) => Promise<FileContext | undefined>;
   /** Plans how a change will be saved for boot, to show before it is applied. */
   planPersist?: (target: DeployTarget, inputs: readonly PersistInput[]) => Promise<{ plan: PersistPlan; basis: PersistBasis } | undefined>;
   /** Saves a kept change for boot, as planned, with the user's choices; undefined where nothing boots (the sandbox). */
   afterConfirm?: (view: DeploymentView, target: DeployTarget, persist: { inputs: readonly PersistInput[]; basis: PersistBasis | undefined; choices: PersistChoices }) => Promise<PersistResult | undefined>;
   /** Then records it in the host's history. */
   record?: (view: DeploymentView, target: DeployTarget) => Promise<NonNullable<DeploymentView['recorded']>>;
+}
+
+/** What a definition written with a file's variables needs: see DeploymentsOptions.fileContext. */
+export interface FileContext {
+  defines: string[];
+  aligned: boolean;
 }
 
 /** A table as it is on the host now. */
@@ -140,6 +153,7 @@ export class Deployments {
   readonly #seconds: number;
   readonly #log: DeploymentsOptions['log'];
   readonly #planPersist: DeploymentsOptions['planPersist'];
+  readonly #fileContext: DeploymentsOptions['fileContext'];
   readonly #afterConfirm: DeploymentsOptions['afterConfirm'];
   readonly #recordKept: DeploymentsOptions['record'];
   /** Hosts with an apply, confirmation or rollback under way, and how many. */
@@ -149,6 +163,7 @@ export class Deployments {
     this.#seconds = options.seconds ?? 60;
     this.#log = options.log;
     this.#planPersist = options.planPersist;
+    this.#fileContext = options.fileContext;
     this.#afterConfirm = options.afterConfirm;
     this.#recordKept = options.record;
   }
@@ -175,18 +190,28 @@ export class Deployments {
     const seen = new Set<string>();
     const tables: DeploymentTable[] = [];
     const annotated = new Map<string, string>();
+    const shownTables = new Map<string, string>();
     for (const change of changes) {
       const label = `${change.family} ${change.table}`;
       if (seen.has(label)) throw new HostError('invalid-definition', `${label} is changed twice`);
       seen.add(label);
       const current = await readTable(target.access, change.family, change.table);
-      const table = planTable(change, current, target.manualOverride);
+      // The editor showed the rules as the file writes them, or the definition uses its variables.
+      const fromFile =
+        change.kind === 'replace' &&
+        current !== undefined &&
+        (change.definition.includes('$') || (change.base !== undefined && comparable(change.base) !== comparable(current.text)));
+      const context = fromFile && this.#fileContext !== undefined ? await this.#fileContext(target, change.family, change.table, change.base).catch(() => undefined) : undefined;
+      if (context?.aligned === true && change.kind === 'replace' && change.base !== undefined) shownTables.set(label, change.base);
+      const table = planTable(change, current, target.manualOverride, context);
       if (table.inPlace !== undefined) annotated.set(label, current!.annotated);
       tables.push(table);
     }
 
     const staging = await makeStaging(target);
     const directory = staging.dir;
+    // The variables the definitions use go first, one a line, as the editor counts lines.
+    const prefix = [...new Set(tables.flatMap((table) => table.defines ?? []))].map((define) => `${define}\n`).join('');
     const rollback = tables.map((table) => table.rollback).join('');
     await stageFile(target, staging, 'rollback.nft', rollback);
     await stageFile(target, staging, 'watchdog.sh', WATCHDOG);
@@ -194,9 +219,9 @@ export class Deployments {
     // nft checks every definition whole first, so its messages name lines of
     // the definitions, which is what the editor shows.
     const whole = (table: DeploymentTable) => (table.inPlace === undefined ? table.script : replaceTableScript(table.family, table.name, table.after));
-    let checkChange = await this.#check(target, staging, 'change.nft', tables.map(whole).join(''));
+    let checkChange = await this.#check(target, staging, 'change.nft', prefix + tables.map(whole).join(''));
     if (checkChange.exitCode === 0 && annotated.size > 0) {
-      const byRule = await this.#check(target, staging, 'change.nft', tables.map((table) => table.script).join(''));
+      const byRule = await this.#check(target, staging, 'change.nft', prefix + tables.map((table) => table.script).join(''));
       if (byRule.exitCode !== 0) {
         // Valid whole but not rule by rule, e.g. the table changed a moment ago: replace it whole after all.
         for (const table of tables) {
@@ -205,7 +230,7 @@ export class Deployments {
           delete table.inPlace;
         }
         annotated.clear();
-        checkChange = await this.#check(target, staging, 'change.nft', tables.map(whole).join(''));
+        checkChange = await this.#check(target, staging, 'change.nft', prefix + tables.map(whole).join(''));
       }
     }
     const checkRollback = await runNft(target.access, ['-c', '-f', `${directory}/rollback.nft`]);
@@ -221,7 +246,8 @@ export class Deployments {
     // How the change will be saved for boot. Not knowing does not stop the change: the review says why.
     const inputs: PersistInput[] = tables.map((table) => {
       const change = changes.find((candidate) => candidate.family === table.family && candidate.table === table.name);
-      return change?.kind === 'elements' ? { table, elements: { add: change.add, remove: change.remove } } : { table };
+      const shown = shownTables.get(`${table.family} ${table.name}`);
+      return change?.kind === 'elements' ? { table, elements: { add: change.add, remove: change.remove } } : { table, ...(shown !== undefined && { shown }) };
     });
     let persist: { plan: PersistPlan; basis: PersistBasis | undefined } | undefined;
     if (validation.ok && this.#planPersist !== undefined) {
@@ -441,7 +467,7 @@ export class Deployments {
  * tables it manages, unless Manual override is on; tables with xt expressions
  * never, because nft cannot recreate those statements.
  */
-export function planTable(change: TableChange, current: CurrentTable | undefined, manualOverride: boolean): DeploymentTable {
+export function planTable(change: TableChange, current: CurrentTable | undefined, manualOverride: boolean, context?: FileContext): DeploymentTable {
   const { family, table: name } = change;
   const label = `${family} ${name}`;
   const owner: TableOwner | undefined = current && tableOwner(current.node, current.listing);
@@ -472,15 +498,19 @@ export function planTable(change: TableChange, current: CurrentTable | undefined
       // Tables hopdeck creates or manages keep the marker, so it cannot be lost by accident.
       const after = current === undefined || managed ? withManagedComment(definition) : definition;
       const before = current?.text;
-      const byRule = current === undefined ? undefined : ruleCommands(family, name, current.annotated, after);
+      // Shown as the file writes them and the live rules: what is the same as shown stays as it is.
+      const shown = context?.aligned === true ? change.base : undefined;
+      const byRule = current === undefined ? undefined : ruleCommands(family, name, current.annotated, after, shown);
       const { script, rollback } = scripts(family, name, before, after);
+      const defines = after.includes('$') ? (context?.defines ?? []).map(oneLine) : [];
       return {
         family,
         name,
         action: current === undefined ? 'create' : 'replace',
         before,
         after,
-        diff: diffLines(before ?? '', after),
+        diff: diffLines(shown === undefined ? (before ?? '') : withMarker(shown, managed), after),
+        ...(defines.length > 0 && { defines }),
         script: byRule?.script ?? script,
         rollback,
         ...(byRule !== undefined && { inPlace: { added: byRule.added, removed: byRule.removed, replaced: byRule.replaced } }),
@@ -494,6 +524,11 @@ export function planTable(change: TableChange, current: CurrentTable | undefined
     case 'elements':
       return planElements(change, current, managed || manualOverride, unmanaged);
   }
+}
+
+/** A shown table as it will be sent: with the marker hopdeck keeps on the tables it manages. */
+function withMarker(shown: string, managed: boolean): string {
+  return managed ? withManagedComment(shown) : shown;
 }
 
 /** Replacing the whole table, and putting it back as it was. */

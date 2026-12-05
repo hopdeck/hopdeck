@@ -392,6 +392,16 @@ A change is a list of table operations: adopt, replace (or create), delete.
      either fails, the review says why and offers to write the whole table
      as it is live into its block (its variables and comments in it are
      lost), or to leave the files alone.
+   - **The editor shows the file's rules** when the file is the live table
+     (checked as above): each chain's rules as the file writes them, one
+     line each, with their variables; a rule form shows a variable in a
+     field whose value is that variable's, where the rule uses it, and
+     writes it back as `$NAME`. The variables defined before the table are
+     listed in the rule dialog and the text mode. The definition sent goes
+     with the table as shown: the server loads that dormant too, and if it
+     is the live table, rules the same as shown are left alone, live and in
+     the file. Its `define`s go first in the nft input, one a line, which
+     the editor counts when it marks the lines nft names.
    - **Elements** added or removed are written into the set's `elements = {
      ... }` as it is written; elements other tools add at run time (fail2ban,
      rules with `update @set`) never get into the file, nor does a set left

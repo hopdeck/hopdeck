@@ -86,3 +86,15 @@ describe('ruleCommands', () => {
     expect(ruleCommands('inet', 't', annotated, definition([...RULES, 'accept comment "a; b"']))?.added).toBe(1);
   });
 });
+
+describe('ruleCommands with the rules as the file writes them', () => {
+  // What the editor showed: rule 5 with the file's variable instead of nft's value.
+  const shown = definition(['ct state established,related accept', 'tcp dport $SSH counter accept', 'tcp dport 80 accept']);
+
+  it('leaves a rule alone that is the same as shown, variable and all', () => {
+    const changed = definition(['ct state established,related accept', 'tcp dport $SSH counter accept', 'tcp dport 80 drop']);
+    expect(ruleCommands('inet', 't', annotated, changed, shown)).toEqual({ script: 'replace rule inet t input handle 6 tcp dport 80 drop\n', added: 0, removed: 0, replaced: 1 });
+    // Without what was shown, the variable looks like a change of its own.
+    expect(ruleCommands('inet', 't', annotated, changed)?.replaced).toBe(2);
+  });
+});

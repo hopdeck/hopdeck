@@ -1227,5 +1227,13 @@
   "deploy.saving.remove": "Usunięta z {{file}}",
   "deploy.persisted.backups": "Pliki sprzed zmiany: {{files}}",
   "deploy.persisted.skipped": "Bez zapisu na następny start, zgodnie z wyborem: {{tables}}",
-  "deploy.saving.wholeWritten": "Zapisana w całości w {{file}}"
+  "deploy.saving.wholeWritten": "Zapisana w całości w {{file}}",
+  "editor.readingFile": "Czytam plik, który definiuje tabelę…",
+  "editor.file.shown": "Reguły tak, jak zapisuje je {{file}}, ze zmiennymi; zachowana zmiana trafi tam, tylko to, co się zmieniło.",
+  "editor.file.listed": "Reguły tak, jak wypisuje je nft, nie tak, jak zapisuje je {{file}}",
+  "editor.variables_one": "{{count}} zmienna z pliku",
+  "editor.variables_few": "{{count}} zmienne z pliku",
+  "editor.variables_many": "{{count}} zmiennych z pliku",
+  "editor.variables_other": "{{count}} zmiennej z pliku",
+  "editor.variablesHint": "Wpisuj je jako $NAZWA w regułach i w polach formularza; nft podstawi ich wartości, wczytując tabelę."
 }

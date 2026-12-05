@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Deployments, readTable, type DeployTarget } from './deploy.ts';
 import { parseFacts } from '../hosts/facts.ts';
-import { persistChange, persistenceStatus, planPersist, saveTable, type PersistTarget } from './persist.ts';
+import { fileContext, persistChange, persistenceStatus, planPersist, saveTable, tableSource, type PersistTarget } from './persist.ts';
 import { DEBIAN_FACTS, FakeExecutor } from '../testing/fake-executor.ts';
 import { hasAccount, hostTarget, testHost, type Account } from '../testing/test-host.ts';
 
@@ -53,6 +53,7 @@ describe.skipIf(testHost?.platform !== 'linux')('persistence on the test host', 
   // As HostManager wires it: planned with the change, saved once it is kept.
   const deployments = new Deployments({
     seconds: 30,
+    fileContext: (_target, family, name, shown) => fileContext(root, family, name, shown),
     planPersist: (_target, inputs) => planPersist(root, inputs),
     afterConfirm: (_view, _target, persist) => persistChange(root, persist.inputs, persist.basis!, persist.choices),
   });
@@ -111,6 +112,30 @@ describe.skipIf(testHost?.platform !== 'linux')('persistence on the test host', 
     await reload();
     expect(await live('hopdeck_vars')).toContain('tcp dport 80 reject');
     expect((await persistenceStatus(root)).tables.find((table) => table.name === 'hopdeck_vars')?.state).toBe('saved');
+  });
+
+  it('shows the rules as the file writes them, and changes one written with a variable, keeping it', async () => {
+    const source = await tableSource(root, 'inet', 'hopdeck_vars');
+    expect(source).toMatchObject({ file: main, variables: [expect.objectContaining({ name: 'HD_PORT', value: '2222' })] });
+    expect(source?.rules?.['input']).toEqual(['tcp dport $HD_PORT accept', 'tcp dport 80 reject']);
+
+    // As the editor sends it: the rules as shown, one of them changed, still with its variable.
+    const text = (await live('hopdeck_vars'))!;
+    const shown = text.replace('tcp dport 2222 accept', 'tcp dport $HD_PORT accept');
+    const definition = shown.replace('tcp dport 80 reject', 'tcp dport $HD_PORT drop');
+    const planned = await deployments.prepare(root.deploy, [{ kind: 'replace', family: 'inet', table: 'hopdeck_vars', definition, base: shown }]);
+    expect(planned.tables[0]).toMatchObject({ defines: ['define HD_PORT = 2222'], inPlace: { replaced: 1, added: 0, removed: 0 } });
+    // Against the rules as shown, only the changed one differs.
+    expect(planned.tables[0]!.diff.filter((line) => line.kind !== 'same').map((line) => `${line.kind} ${line.text.trim()}`)).toEqual(['add tcp dport $HD_PORT drop', 'remove tcp dport 80 reject']);
+    const before = await read();
+    await keep(planned);
+    expect(await read()).toBe(before.replace('tcp dport 80 reject', 'tcp dport $HD_PORT drop'));
+    expect(await live('hopdeck_vars')).toContain('tcp dport 2222 drop');
+
+    // Put it back for what follows.
+    const back = (await live('hopdeck_vars'))!.replace('tcp dport 2222 drop', 'tcp dport 80 reject');
+    await keep(await deployments.prepare(root.deploy, [{ kind: 'replace', family: 'inet', table: 'hopdeck_vars', definition: back }]));
+    expect(await read()).toBe(before);
   });
 
   it('keeps elements other tools add out of the file, and writes those hopdeck adds into its elements', async () => {

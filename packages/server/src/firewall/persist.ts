@@ -9,6 +9,7 @@ import {
   dormantCopy,
   editElementsInFile,
   editTableInFile,
+  fileRules,
   findTableInConfig,
   includesOf,
   isManaged,
@@ -43,6 +44,8 @@ import {
   type PersistPlan,
   type PersistPlanTable,
   type PersistResult,
+  type TableFileSource,
+  variablesOf,
 } from '@hopdeck/core';
 import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
@@ -196,10 +199,54 @@ function newTablePlace(config: BootConfig): { kind: 'directory'; directory: stri
   return { kind: 'main' };
 }
 
+/**
+ * A table as the file that defines it writes it, when the file is the live
+ * table: each chain's rules with their variables, one line each, and the
+ * variables defined before it. Undefined where no file defines the table.
+ */
+export async function tableSource(target: PersistTarget, family: Family, name: string): Promise<TableFileSource | undefined> {
+  const located = await bootConfig(target);
+  if (located.config === undefined) return undefined;
+  const site = findTableInConfig(located.config.root, family, name);
+  if (site.file === undefined || site.statement === undefined) return undefined;
+  const file = site.file;
+  const statement = site.statement;
+  const defines = definesBefore(located.config.root, { file, statement });
+  const source: TableFileSource = { file: file.path, line: file.text.slice(0, statement.start).split('\n').length, variables: variablesOf(defines) };
+  if (site.problem !== undefined) return { ...source, problem: site.problem };
+  const json = await liveJson(target.access);
+  const listing = tableText(await liveListing(target.access), family, name);
+  const [copy] = await dormantShapes(target, [{ family, script: (name_) => dormantCopy(file.text, statement, family, name_, defines) }]);
+  if (copy!.error !== undefined) return { ...source, problem: `nft could not load the table as the file defines it: ${copy!.error}` };
+  if (listing === undefined || copy!.shape !== tableShape(json, family, name)) return { ...source, problem: `${file.path} defines ${family} ${name} other than it is live` };
+  return { ...source, rules: Object.fromEntries(fileRules(file.text, statement)) };
+}
+
+/**
+ * What loading a definition with variables needs: the defines before the
+ * table in its file. With `shown`, the table as the editor showed it, also
+ * whether that is the live table rule for rule, so that rules the same as
+ * shown can be left alone. Undefined where no file defines the table.
+ */
+export async function fileContext(target: PersistTarget, family: Family, name: string, shown: string | undefined): Promise<{ defines: string[]; aligned: boolean } | undefined> {
+  const located = await bootConfig(target);
+  if (located.config === undefined) return undefined;
+  const site = findTableInConfig(located.config.root, family, name);
+  if (site.file === undefined || site.statement === undefined) return undefined;
+  const defines = definesBefore(located.config.root, { file: site.file, statement: site.statement });
+  const block = shown === undefined ? undefined : tableIn(shown, family, name, true);
+  if (shown === undefined || block === undefined) return { defines, aligned: false };
+  const json = await liveJson(target.access);
+  const [copy] = await dormantShapes(target, [{ family, script: (name_) => dormantCopy(shown, block, family, name_, defines) }]);
+  return { defines, aligned: copy!.error === undefined && copy!.shape === tableShape(json, family, name) };
+}
+
 /** What hopdeck needs to know about a change to save it: the table, and for elements what came and went. */
 export interface PersistInput {
   table: DeploymentTable;
   elements?: { add: readonly string[]; remove: readonly string[] };
+  /** The table as the editor showed it, with the file's rules, when that was the live table rule for rule. */
+  shown?: string;
 }
 
 /** What planning keeps for writing: each table's live shape before the change, and what each file was. */
@@ -301,7 +348,7 @@ async function planTables(target: PersistTarget, config: BootConfig, inputs: rea
   const tables: PersistPlanTable[] = [];
   const live = mode === 'write' ? await liveListing(target.access) : undefined;
 
-  for (const { table, elements } of inputs) {
+  for (const { table, elements, shown } of inputs) {
     const { family, name } = table;
     const key = `${family} ${name}`;
     const entry: PersistPlanTable = { family, name, how: 'none', diff: [] };
@@ -346,7 +393,7 @@ async function planTables(target: PersistTarget, config: BootConfig, inputs: rea
     }
 
     const defines = definesBefore(config.root, { file: site.file, statement: site.statement });
-    const inPlace = await changeInPlace(target, text, statement, table, after, elements, defines, basis.shapes.get(tableKey(family, name)));
+    const inPlace = await changeInPlace(target, text, statement, table, after, elements, defines, basis.shapes.get(tableKey(family, name)), shown);
     if (inPlace.text !== undefined) {
       Object.assign(entry, { how: 'in-place', diff: diffLines(text, inPlace.text) });
       texts.set(path, inPlace.text);
@@ -379,6 +426,7 @@ async function changeInPlace(
   elements: PersistInput['elements'],
   defines: readonly string[],
   baseShape: string | undefined,
+  shown: string | undefined,
 ): Promise<{ text?: string; choice?: NonNullable<PersistPlanTable['choice']> }> {
   const { family, name } = table;
   const before = table.before;
@@ -400,7 +448,7 @@ async function changeInPlace(
   const edited: FileEdit =
     table.action === 'elements' && table.set !== undefined && elements !== undefined
       ? editElementsInFile(text, statement, table.set.kind, table.set.name, elements.add, elements.remove)
-      : editTableInFile(text, statement, family, name, normalizedTable(before), after);
+      : editTableInFile(text, statement, family, name, normalizedTable(before), after, shown);
   if (edited.text === undefined) return { choice: { reason: 'not-in-place', detail: edited.problem } };
 
   // What the edited file defines must be the new table exactly.

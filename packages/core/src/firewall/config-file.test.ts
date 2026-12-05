@@ -9,14 +9,17 @@ import {
   dormantCopy,
   editElementsInFile,
   editTableInFile,
+  fileRules,
   findTableInConfig,
   includesOf,
+  oneLine,
   NftSyntaxError,
   ownLinesMatch,
   parseNft,
   removeTableFromFile,
   replaceTableInFile,
   tableOf,
+  variablesOf,
   type ConfigFile,
   type NftStatement,
 } from './config-file.ts';
@@ -238,5 +241,35 @@ describe('dormantCopy and ownLinesMatch', () => {
     expect(ownLinesMatch(FILE, filterOf(FILE), withManagedComment(LISTED), 'inet', 'filter')).toBe(false);
     const marked = FILE.replace('table inet filter {\n', 'table inet filter {\n\tcomment "managed by hopdeck";\n');
     expect(ownLinesMatch(marked, filterOf(marked), withManagedComment(LISTED), 'inet', 'filter')).toBe(true);
+  });
+});
+
+describe('rules and variables as the editor shows them', () => {
+  it('puts a rule on one line, without comments, strings kept as they are', () => {
+    expect(oneLine('ip protocol icmp icmp type {\n\techo-reply,  # type 0\n\techo-request\n} accept \\\n\tcomment "Accept  ICMP"')).toBe('ip protocol icmp icmp type { echo-reply, echo-request } accept comment "Accept  ICMP"');
+  });
+
+  it('lists each chain\'s rules, and the variables defined before the table', () => {
+    expect(fileRules(FILE, filterOf(FILE)).get('input')).toEqual([
+      'iif lo accept',
+      'ct state established,related accept',
+      'iifname $WAN tcp dport $SSH_PORTS drop',
+      'ip saddr $LAN tcp dport $SSH_PORTS accept',
+      'ip saddr @blocked drop',
+    ]);
+    expect(variablesOf(['define WAN = "eth0"', 'define LAN = 192.168.1.0/24', 'redefine WAN = "eth1"', 'define X = 1', 'undefine X'])).toEqual([
+      { name: 'WAN', value: '"eth1"' },
+      { name: 'LAN', value: '192.168.1.0/24' },
+    ]);
+  });
+
+  it('compares a change with the rules as shown, so their variables stay', () => {
+    const shown = LISTED.replace('iifname "eth0" tcp dport { 22, 2222 } drop', 'iifname $WAN tcp dport $SSH_PORTS drop').replace(
+      'ip saddr 192.168.1.0/24 tcp dport { 22, 2222 } accept',
+      'ip saddr $LAN tcp dport $SSH_PORTS accept',
+    );
+    const after = shown.replace('iifname $WAN tcp dport $SSH_PORTS drop', 'iifname $WAN tcp dport $SSH_PORTS reject');
+    const result = editTableInFile(FILE, filterOf(FILE), 'inet', 'filter', LISTED, after, shown).text!;
+    expect(result).toBe(FILE.replace('iifname $WAN tcp dport $SSH_PORTS drop', 'iifname $WAN tcp dport $SSH_PORTS reject'));
   });
 });

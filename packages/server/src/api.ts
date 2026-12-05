@@ -181,6 +181,14 @@ const ROUTES: Route[] = [
   },
   {
     method: 'GET',
+    pattern: /^\/api\/hosts\/([^/]+)\/tables\/([a-z0-9]+)\/([^/]+)\/source$/,
+    async handle(_req, [id, family, name], ctx) {
+      if (!FAMILIES.includes(family as Family)) throw new ApiError(400, 'invalid-query', 'no such family');
+      return { body: found(await ctx.hosts.tableSource(id!, family as Family, decodeURIComponent(name!))) };
+    },
+  },
+  {
+    method: 'GET',
     pattern: /^\/api\/hosts\/([^/]+)\/persistence$/,
     async handle(_req, [id], ctx) {
       return { body: { persistence: found(await ctx.hosts.persistence(id!)) } };

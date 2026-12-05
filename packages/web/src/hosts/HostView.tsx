@@ -14,10 +14,12 @@ import {
   type PlatformId,
   type Privilege,
   type TableChange,
+  type TableFileSource,
   type UciChange,
 } from '@hopdeck/core';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Callout } from '../components/Callout.tsx';
+import { api } from '../api.ts';
 import { ErrorBody, ErrorCallout, ErrorVarsProvider, errorTitle, toErrorInfo, type ErrorInfo } from '../components/ErrorCallout.tsx';
 import { AlertIcon, CheckIcon, HostKindIcon, InfoIcon, LockIcon, RefreshIcon, SandboxIcon, TrashIcon } from '../components/icons.tsx';
 import { PasswordField } from '../components/PasswordField.tsx';
@@ -83,7 +85,9 @@ interface Editing {
 function rejection(result: DeploymentResult, sent: string): EditorProblem | undefined {
   const lines = (text: string) => text.trimEnd().split('\n').length;
   const after = result.view?.tables[0]?.after;
-  const preamble = 2 + (after === undefined ? 0 : Math.max(0, lines(after) - lines(sent)));
+  // The variables of the table's file go before it, one a line.
+  const defines = result.view?.tables[0]?.defines?.length ?? 0;
+  const preamble = 2 + defines + (after === undefined ? 0 : Math.max(0, lines(after) - lines(sent)));
   if (result.view?.state === 'invalid') return { message: result.view.validation.message, preamble };
   if (result.error?.code === 'invalid-definition') return { message: result.error.message, preamble };
   return undefined;
@@ -164,6 +168,23 @@ export function HostView({ host, connecting, onConnect, onRemove, onUnlock, onUp
   const [restoredFrom, setRestoredFrom] = useState<number>();
   // The table open in the editor, which takes the place of the rules view.
   const [editing, setEditing] = useState<Editing>();
+  // The table's file, read as the editor opens: its rules with their variables, if it is the live table.
+  const [fileSource, setFileSource] = useState<{ key: string; source?: TableFileSource; error?: ErrorInfo }>();
+  const editKey = editing === undefined || editing.create !== undefined ? undefined : `${editing.family} ${editing.table}`;
+  useEffect(() => {
+    if (editKey === undefined || editing === undefined) return;
+    let cancelled = false;
+    setFileSource(undefined);
+    api
+      .get<{ source?: TableFileSource }>(`/hosts/${encodeURIComponent(host.id)}/tables/${editing.family}/${encodeURIComponent(editing.table)}/source`)
+      .then((read) => !cancelled && setFileSource({ key: editKey, ...(read.source !== undefined && { source: read.source }) }))
+      .catch((error: unknown) => !cancelled && setFileSource({ key: editKey, error: toErrorInfo(error) }));
+    return () => {
+      cancelled = true;
+    };
+    // Read once each time a table is opened.
+  }, [editKey, host.id]);
+  const fileReady = editKey === undefined || fileSource?.key === editKey;
   const [creating, setCreating] = useState(false);
   const [traceSession, setTraceSession] = useState<TraceSession>(NEW_TRACE_SESSION);
   const [liveSeconds, setLiveSeconds] = useState(5);
@@ -190,8 +211,9 @@ export function HostView({ host, connecting, onConnect, onRemove, onUnlock, onUp
       : ruleset.model?.ruleset.tables.find((node) => node.table.family === editing.family && node.table.name === editing.table);
   const source = useMemo(() => {
     if (editing?.create !== undefined) return newTableSource(editing.family, editing.table, editing.create);
-    return ruleset.model !== undefined && editedNode !== undefined ? liveSource(ruleset.model, editedNode) : undefined;
-  }, [ruleset.model, editedNode, editing?.family, editing?.table, editing?.create]);
+    if (!fileReady) return undefined;
+    return ruleset.model !== undefined && editedNode !== undefined ? liveSource(ruleset.model, editedNode, fileSource?.source) : undefined;
+  }, [ruleset.model, editedNode, editing?.family, editing?.table, editing?.create, fileReady, fileSource]);
 
   useEffect(() => {
     if (tab !== 'rules' || scrollTarget === undefined) return;
@@ -335,7 +357,14 @@ export function HostView({ host, connecting, onConnect, onRemove, onUnlock, onUp
                 label: t(uci ? 'tabs.fw4' : 'tabs.rules'),
                 content:
                   editing !== undefined && ruleset.model !== undefined ? (
-                    editedNode !== undefined || editing.create !== undefined ? (
+                    !fileReady ? (
+                      <p className={styles.loading} role="status">
+                        <span className="spinner" aria-hidden="true" />
+                        {t('editor.readingFile')}
+                      </p>
+                    ) : editedNode !== undefined || editing.create !== undefined ? (
+                      <>
+                      {fileSource?.error !== undefined && <ErrorCallout error={fileSource.error} />}
                       <TableEditor
                         key={`${editing.family} ${editing.table}`}
                         family={editing.family}
@@ -353,6 +382,7 @@ export function HostView({ host, connecting, onConnect, onRemove, onUnlock, onUp
                         }}
                         onClose={() => setEditing(undefined)}
                       />
+                      </>
                     ) : (
                       <Callout tone="warn" icon={<AlertIcon />} title={t('editor.gone', { table: `${editing.family} ${editing.table}` })}>
                         <button type="button" className="btn btn-sm" onClick={() => setEditing(undefined)}>

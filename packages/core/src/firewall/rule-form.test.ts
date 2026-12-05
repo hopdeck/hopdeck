@@ -7,7 +7,7 @@ import rulesJson from '../../test/fixtures/rules.json' with { type: 'json' };
 import rulesListing from '../../test/fixtures/rules.listing?raw';
 import { parseListing, stripHandles } from './listing.ts';
 import { ruleKey } from './keys.ts';
-import { emptyRule, renderRule, ruleForm, type RuleForm } from './rule-form.ts';
+import { emptyRule, renderRule, ruleForm, withVariables, type RuleForm } from './rule-form.ts';
 import { parseRuleset } from './ruleset.ts';
 import { chainPolicy, chains, editableTable, editSetBlock, newChain, newSetBlock, newTable, refreshUntouched, renderTable, setSpecOf, withPolicy } from './table-edit.ts';
 
@@ -264,5 +264,31 @@ describe('refreshUntouched', () => {
     expect(refreshUntouched(definition, base, now, 'inet', 't')).toBe(definition);
     const odd = `${definition}# trailing comment\n`;
     expect(refreshUntouched(odd, base, now, 'inet', 't')).toBe(odd);
+  });
+});
+
+describe('withVariables', () => {
+  const form: RuleForm = {
+    ...emptyRule(),
+    protocol: 'tcp',
+    inInterface: { value: 'eth0', negate: false, byIndex: false },
+    dstPort: { value: '22, 2222', negate: false },
+    order: ['inInterface', 'dstPort', 'action'],
+  };
+  const variables = [
+    { name: 'WAN', value: '"eth0"' },
+    { name: 'SSH_PORTS', value: '{ 2222, 22 }' },
+    { name: 'OTHER', value: '22, 2222' },
+  ];
+
+  it('shows the variables the file’s rule uses where their values are, and writes them back', () => {
+    const shown = withVariables(form, 'iifname $WAN tcp dport $SSH_PORTS accept', variables);
+    expect(shown.inInterface?.value).toBe('$WAN');
+    expect(shown.dstPort?.value).toBe('$SSH_PORTS');
+    expect(renderRule(shown, 'inet')).toBe('iifname $WAN tcp dport $SSH_PORTS accept');
+  });
+
+  it('leaves values of variables the rule does not use', () => {
+    expect(withVariables(form, 'iifname "eth0" tcp dport { 22, 2222 } accept', variables)).toEqual(form);
   });
 });

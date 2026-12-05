@@ -218,6 +218,8 @@ export interface DeploymentTable {
   /** The nft input that makes the change, and the one that undoes it. */
   script: string;
   rollback: string;
+  /** The variables the definition uses, defined before it in the file that defines the table; loaded with it. */
+  defines?: string[];
   /**
    * The change touches only rules, so it is made rule by rule: the other rules
    * keep their handles, counters and limit state. The rollback still puts the
@@ -296,6 +298,19 @@ export interface PersistPlanTable {
   notManaged?: boolean;
   /** Why it cannot be saved at all. */
   problem?: { code: HostErrorCode; detail: string };
+}
+
+/** A table as the file that defines it writes it, for the editor to show. */
+export interface TableFileSource {
+  file: string;
+  /** The line its block starts on. */
+  line: number;
+  /** The variables defined before it, which its rules may use. */
+  variables: { name: string; value: string }[];
+  /** Each chain's rules as the file writes them, one line each, rule for rule the live ones; absent when the file is not the live table. */
+  rules?: Record<string, string[]>;
+  /** Why the rules are not given. */
+  problem?: string;
 }
 
 /** What the user decided for the tables of a plan with a choice, by "family name": write them whole, or not. */

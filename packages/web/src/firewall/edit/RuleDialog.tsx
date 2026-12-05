@@ -43,6 +43,8 @@ interface RuleDialogProps {
   /** Named counters of the table. */
   counters: readonly string[];
   sets: readonly SetInfo[];
+  /** Variables of the table's file, which fields and the text may use as $NAME. */
+  variables?: readonly { name: string; value: string }[];
   onSave(rule: RuleEdit): void;
   onClose(): void;
 }
@@ -112,7 +114,7 @@ function tidy(form: RuleForm): RuleForm {
 }
 
 /** Edits one rule: tabs of fields and a live preview of the nft line. */
-export function RuleDialog({ rule, family, chain, chains, counters, sets, onSave, onClose }: RuleDialogProps) {
+export function RuleDialog({ rule, family, chain, chains, counters, sets, variables = [], onSave, onClose }: RuleDialogProps) {
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState<RuleForm>(emptyRule);
@@ -464,6 +466,7 @@ export function RuleDialog({ rule, family, chain, chains, counters, sets, onSave
         <h2 id="rule-title" className={styles.dialogTitle}>
           {t(rule === 'new' ? 'rule.titleNew' : 'rule.titleEdit', { chain })}
         </h2>
+        {variables.length > 0 && <Variables variables={variables} />}
         {text === undefined ? (
           <Tabs
             label={t('rule.tabs')}
@@ -689,5 +692,23 @@ function InterfaceField({ label, match, onChange }: { label: string; match: Inte
         </label>
       </span>
     </Field>
+  );
+}
+
+/** The variables of the table's file, to write in fields and text as $NAME. */
+export function Variables({ variables }: { variables: readonly { name: string; value: string }[] }) {
+  const { t } = useI18n();
+  return (
+    <details className={styles.variables}>
+      <summary>{t('editor.variables', { count: variables.length })}</summary>
+      <p className={styles.note}>{t('editor.variablesHint')}</p>
+      <ul className={styles.variableList}>
+        {variables.map((variable) => (
+          <li key={variable.name} className="mono">
+            ${variable.name} = {variable.value}
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }

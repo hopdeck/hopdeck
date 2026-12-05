@@ -51,6 +51,11 @@
   includes, or at the end of the main file. Each write keeps a copy of the
   file in /var/lib/hopdeck/firewall/backups. Hosts with copies from earlier
   versions are not moved over.
+- The editor shows a table's rules as the file that defines it writes
+  them, with its variables, and keeps them: a form shows `$WAN` where the
+  rule uses it, the text mode takes any variable the file defines before
+  the table, and the rule dialog lists them. Rules left as shown stay as
+  they are, live and in the file; a changed one keeps its variables.
 - A traffic rule dragged elsewhere on OpenWrt is marked as changed, not the
   rules it passed.
 - The tabs of a host wrap onto a second row when they do not fit, each group

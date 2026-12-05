@@ -283,6 +283,58 @@ export function ownLinesMatch(text: string, statement: NftStatement, listing: st
   return listed.length === written.length && listed.every((line) => written.includes(line));
 }
 
+/**
+ * A statement on one line, as the editor shows a rule: comments and line
+ * continuations taken out, runs of white space outside strings made one.
+ */
+export function oneLine(text: string): string {
+  let out = '';
+  for (let at = 0; at < text.length; ) {
+    const char = text[at]!;
+    if (char === '"') {
+      const end = text.indexOf('"', at + 1);
+      const quote = end === -1 ? text.slice(at) : text.slice(at, end + 1);
+      out += quote;
+      at += quote.length;
+    } else if (char === '#') {
+      at = lineEnd(text, at);
+    } else if (char === '\\' && /^\\\r?\n/.test(text.slice(at, at + 3))) {
+      if (!out.endsWith(' ')) out += ' ';
+      at += text[at + 1] === '\r' ? 3 : 2;
+    } else if (/\s/.test(char)) {
+      if (!out.endsWith(' ')) out += ' ';
+      at += 1;
+    } else {
+      out += char;
+      at += 1;
+    }
+  }
+  return out.trim();
+}
+
+/** The rules of each chain of a table's block, by chain name, in order, one line each. */
+export function fileRules(text: string, statement: NftStatement): Map<string, string[]> {
+  return new Map(new Layout(text, statement).parts().chains.map((chain) => [chain.name, chain.rules.map((rule) => oneLine(rule.text))]));
+}
+
+/** A variable nft knows: its name without "$", and its value as written. */
+export interface NftVariable {
+  name: string;
+  value: string;
+}
+
+/** The variables that define, redefine and undefine statements leave, in the order first defined. */
+export function variablesOf(defines: readonly string[]): NftVariable[] {
+  const variables = new Map<string, string>();
+  for (const statement of defines) {
+    const match = /^(define|redefine|undefine)\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*(?:=\s*([\s\S]*))?$/.exec(oneLine(statement));
+    if (match === null) continue;
+    if (match[1] === 'undefine') variables.delete(match[2]!);
+    else variables.set(match[2]!, (match[3] ?? '').trim());
+  }
+  return [...variables].map(([name, value]) => ({ name, value }));
+}
+
 /** What a change of a file comes to: its new text, or why hopdeck will not write it. */
 export type FileEdit = { text: string; problem?: undefined } | { problem: string; text?: undefined };
 
@@ -293,10 +345,12 @@ export type FileEdit = { text: string; problem?: undefined } | { problem: string
  * variables and comments. The file's table must load as `base` does, rule
  * for rule, which the caller checks; the result is checked again in turn.
  */
-export function editTableInFile(text: string, statement: NftStatement, family: Family, name: string, base: string, after: string): FileEdit {
+export function editTableInFile(text: string, statement: NftStatement, family: Family, name: string, base: string, after: string, shown?: string): FileEdit {
   const before = definitionTable(base, family, name);
   const next = definitionTable(after, family, name);
   if (before === undefined || next === undefined) return { problem: `hopdeck could not read the table ${family} ${name}` };
+  // The rules as the editor showed them, as the file has them: what is the same there is left alone.
+  const seen = shown === undefined ? undefined : definitionTable(shown, family, name);
   const layout = new Layout(text, statement);
   const edits = new Edits(text);
   const file = layout.parts();
@@ -346,7 +400,8 @@ export function editTableInFile(text: string, statement: NftStatement, family: F
       continue;
     }
     if (there === undefined) return { problem: `chain ${chain.name} of ${family} ${name} is not in the file's table` };
-    const problem = editChain(layout, edits, there, old, chain);
+    const showed = seen === undefined ? undefined : chains(seen).find((candidate) => candidate.name === chain.name);
+    const problem = editChain(layout, edits, there, old, chain, showed !== undefined && showed.rules.length === old.rules.length ? showed.rules : undefined);
     if (problem !== undefined) return { problem: `chain ${chain.name} of ${family} ${name}: ${problem}` };
   }
   for (const chain of oldChains) {
@@ -362,7 +417,7 @@ export function editTableInFile(text: string, statement: NftStatement, family: F
 const CHAIN_HEADER = ['type', 'policy', 'comment', 'devices', 'flags'];
 const VARIABLES = ['define', 'redefine', 'undefine'];
 
-function editChain(layout: Layout, edits: Edits, there: FileChain, old: EditableChain, chain: EditableChain): string | undefined {
+function editChain(layout: Layout, edits: Edits, there: FileChain, old: EditableChain, chain: EditableChain, shown: EditableChain['rules'] | undefined): string | undefined {
   if (there.rules.length !== old.rules.length) return `the file has ${there.rules.length} rules where ${old.rules.length} are live`;
   const rulesIndent = layout.statementIndent(there.rules[0] ?? there.header[0]) ?? layout.indent(2);
 
@@ -398,7 +453,7 @@ function editChain(layout: Layout, edits: Edits, there: FileChain, old: Editable
     removed = [];
     added = [];
   };
-  for (const line of diffLines(text(old.rules), text(chain.rules))) {
+  for (const line of diffLines(text(shown ?? old.rules), text(chain.rules))) {
     if (line.kind === 'remove') {
       removed.push(oldIndex);
       oldIndex += 1;

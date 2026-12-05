@@ -193,6 +193,39 @@ export function ruleForm(rule: NftRule, printed: string): RuleForm | undefined {
   return withoutCounterValues(renderRule(form, rule.family)) === withoutCounterValues(printed) ? form : undefined;
 }
 
+/**
+ * The form with variables where the file's rule has them: a field whose
+ * value is a variable's, in a rule written with that variable, shows the
+ * variable instead, so that editing the rule in the form keeps it.
+ */
+export function withVariables(form: RuleForm, written: string, variables: readonly { name: string; value: string }[]): RuleForm {
+  const used = variables.filter((variable) => new RegExp(`\\$${variable.name.replace(/[.-]/g, '\\$&')}(?![A-Za-z0-9_.-])`).test(written));
+  if (used.length === 0) return form;
+  const items = (text: string) =>
+    text
+      .replace(/^\s*\{|\}\s*$/g, '')
+      .split(',')
+      .map((item) => item.trim().replace(/^"(.*)"$/, '$1'))
+      .filter((item) => item !== '')
+      .sort()
+      .join(',');
+  const swap = <T extends Match>(match: T | undefined): T | undefined => {
+    if (match === undefined || match.value.startsWith('$')) return match;
+    const found = used.find((variable) => items(variable.value) === items(match.value));
+    return found === undefined ? match : { ...match, value: `$${found.name}` };
+  };
+  const next: RuleForm = { ...form };
+  for (const field of ['srcAddress', 'dstAddress', 'srcPort', 'dstPort', 'pktType'] as const) {
+    const swapped = swap(form[field]);
+    if (swapped !== undefined) next[field] = swapped;
+  }
+  for (const field of ['inInterface', 'outInterface'] as const) {
+    const swapped = swap(form[field]);
+    if (swapped !== undefined) next[field] = swapped;
+  }
+  return next;
+}
+
 export function emptyRule(): RuleForm {
   return { action: { kind: 'accept' }, order: [] };
 }
@@ -333,7 +366,9 @@ function renderComparison({ op, value }: Comparison): string {
 function renderInterface(direction: 'i' | 'o', match: InterfaceMatch): string {
   const key = match.byIndex ? `${direction}if` : `${direction}ifname`;
   const value = match.value.trim();
-  const names = value.startsWith('{') ? value : list(value.split(',').map((name) => quote(name.trim().replace(/^"(.*)"$/, '$1'))).join(', '));
+  // A variable stands for its value as written, quotes and all.
+  const named = (name: string) => (name.startsWith('$') ? name : quote(name.replace(/^"(.*)"$/, '$1')));
+  const names = value.startsWith('{') ? value : list(value.split(',').map((name) => named(name.trim())).join(', '));
   return `${key} ${match.negate ? '!= ' : ''}${names}`;
 }
 

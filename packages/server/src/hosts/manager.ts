@@ -27,6 +27,7 @@ import type {
   PersistenceStatus,
   PersistChoices,
   PersistResult,
+  TableFileSource,
   Family,
   RulesetSnapshot,
   SshKeysView,
@@ -48,7 +49,7 @@ import { readPacketLog } from '../firewall/packet-log.ts';
 import { enableForwarding, readNetwork, readRoute } from './network.ts';
 import { collectFacts } from './facts.ts';
 import { HostKeys } from './host-keys.ts';
-import { enableService, persistChange, persistenceStatus, planPersist, saveTable, type PersistTarget } from '../firewall/persist.ts';
+import { enableService, fileContext, persistChange, persistenceStatus, planPersist, saveTable, tableSource, type PersistTarget } from '../firewall/persist.ts';
 import { LocalExecutor } from './local.ts';
 import { detectPrivilege, runNft, type NftAccess } from './privilege.ts';
 import { isValidDestination, SshExecutor } from './ssh.ts';
@@ -141,6 +142,7 @@ export class HostManager {
     this.#deployments = new Deployments({
       ...(options.rollbackSeconds !== undefined && { seconds: options.rollbackSeconds }),
       log: (entry) => this.#logChange(entry),
+      fileContext: async (target, family, name, shown) => (target.kind === 'sandbox' ? undefined : fileContext(this.#persistTarget(entryOf(target.hostId)), family, name, shown)),
       // The sandbox is gone when hopdeck stops: there is no boot to save for.
       planPersist: async (target, inputs) => (target.kind === 'sandbox' ? undefined : planPersist(this.#persistTarget(entryOf(target.hostId)), inputs)),
       afterConfirm: async (view, deployTarget, persist) => {
@@ -420,6 +422,15 @@ export class HostManager {
   async persistence(id: string): Promise<PersistenceStatus | undefined> {
     const entry = this.#entries.get(id);
     return entry === undefined ? undefined : persistenceStatus(this.#persistTarget(entry));
+  }
+
+  /** A table as the file that defines it writes it, for the editor (`source` absent where no file does); undefined for an unknown host. */
+  async tableSource(id: string, family: Family, name: string): Promise<{ source?: TableFileSource } | undefined> {
+    const entry = this.#entries.get(id);
+    if (entry === undefined) return undefined;
+    if (entry.kind === 'sandbox' || entry.status.state !== 'connected') return {};
+    const source = await tableSource(this.#persistTarget(entry), family, name);
+    return source === undefined ? {} : { source };
   }
 
   /** save: write one table into the files as it is live; service: enable nftables.service. */

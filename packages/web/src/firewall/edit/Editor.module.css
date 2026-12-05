@@ -668,3 +668,22 @@
     gap: 4px;
   }
 }
+
+.variables {
+  display: grid;
+  gap: 4px;
+  font-size: var(--text-sm);
+}
+
+.variables summary {
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.variableList {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding-left: 18px;
+  font-size: var(--text-xs);
+}

@@ -1157,5 +1157,11 @@
   "deploy.saving.remove": "Taken out of {{file}}",
   "deploy.persisted.backups": "The files as they were: {{files}}",
   "deploy.persisted.skipped": "Not saved for the next boot, as chosen: {{tables}}",
-  "deploy.saving.wholeWritten": "Written whole into {{file}}"
+  "deploy.saving.wholeWritten": "Written whole into {{file}}",
+  "editor.readingFile": "Reading the file that defines the table…",
+  "editor.file.shown": "Rules as {{file}} writes them, with its variables; a kept change goes there, only what changed.",
+  "editor.file.listed": "Rules as nft lists them, not as {{file}} writes them",
+  "editor.variables_one": "{{count}} variable of the file",
+  "editor.variables_other": "{{count}} variables of the file",
+  "editor.variablesHint": "Write them as $NAME in rules and in the fields of the form; nft takes their values when it loads the table."
 }
