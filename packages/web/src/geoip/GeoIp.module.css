@@ -1,0 +1,100 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Copyright (C) 2026 Mateusz T (Tenir) */
+
+.source {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px;
+}
+
+.heading {
+  margin: 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.sources {
+  display: grid;
+  gap: 8px;
+}
+
+.sourceOption {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: var(--text-sm);
+}
+
+.sourceOption > span {
+  display: grid;
+  gap: 2px;
+}
+
+.sourceNote {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.bad {
+  color: var(--danger);
+  font-size: var(--text-xs);
+}
+
+.attribution {
+  margin: 0;
+  font-size: var(--text-xs);
+}
+
+.exceptions {
+  display: grid;
+  gap: 4px;
+}
+
+.section {
+  margin: 6px 0 0;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.picker {
+  display: grid;
+  gap: 6px;
+}
+
+.chosen {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.chip {
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.countryList {
+  display: grid;
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
+}
+
+.country {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--text-sm);
+}
+
+.ranges {
+  margin-left: auto;
+  color: var(--text-subtle);
+  font-size: var(--text-xs);
+}

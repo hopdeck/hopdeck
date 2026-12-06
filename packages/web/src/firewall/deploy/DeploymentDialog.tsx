@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Mateusz T (Tenir)
 
 import type { DeploymentView, PersistChoices, PersistPlanTable, TableChange } from '@hopdeck/core';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../../api.ts';
 import { Callout } from '../../components/Callout.tsx';
 import { ErrorCallout, toErrorInfo, type ErrorInfo } from '../../components/ErrorCallout.tsx';
@@ -29,6 +29,10 @@ interface DeploymentDialogProps {
   changes: TableChange[] | undefined;
   /** The history version the changes put back, for the record. */
   restoredFrom?: number | undefined;
+  /** A deployment the server planned already, e.g. GeoIP's table; opens the dialog instead of `changes`. */
+  prepared?: DeploymentView | undefined;
+  /** Shown above the change, e.g. that it would cut hopdeck's own connection. */
+  warning?: ReactNode;
   onClose(result: DeploymentResult): void;
 }
 
@@ -41,7 +45,7 @@ export const ACTIONS: Record<DeploymentView['tables'][number]['action'], Message
 };
 
 /** Plan, review, apply, then keep or roll back one change. */
-export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, onClose }: DeploymentDialogProps) {
+export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, prepared, warning, onClose }: DeploymentDialogProps) {
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   const [view, setView] = useState<DeploymentView>();
@@ -51,7 +55,7 @@ export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, onCl
   // For tables the files cannot take in place: write them whole, or leave the files alone.
   const [choices, setChoices] = useState<PersistChoices>({});
 
-  const open = changes !== undefined;
+  const open = changes !== undefined || prepared !== undefined;
   const awaiting = view?.state === 'awaiting-confirmation';
   const finished = view !== undefined && ['confirmed', 'rolled-back', 'failed', 'invalid'].includes(view.state);
 
@@ -76,7 +80,8 @@ export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, onCl
       setError(undefined);
       setChoices({});
       element.showModal();
-      void run(() => api.post(`/hosts/${encodeURIComponent(hostId)}/deployments`, { changes, ...(restoredFrom !== undefined && { restoredFrom }) }));
+      if (prepared !== undefined) setView(prepared);
+      else void run(() => api.post(`/hosts/${encodeURIComponent(hostId)}/deployments`, { changes, ...(restoredFrom !== undefined && { restoredFrom }) }));
     } else if (!open && element.open) {
       element.close();
     }
@@ -129,6 +134,7 @@ export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, onCl
           <span className={styles.host}>{hostName}</span>
         </header>
         {restoredFrom !== undefined && <p className={styles.restoring}>{t('deploy.restoring', { version: restoredFrom })}</p>}
+        {warning}
 
         {view === undefined && busy && (
           <p className={styles.progress} role="status">
@@ -300,10 +306,18 @@ function Saving({ table, choice, onChoice }: { table: PersistPlanTable; choice: 
   }
   if (table.how === 'none') return null;
   return (
-    <details className={styles.commands}>
-      <summary>{t(HOW[table.how], { file })}</summary>
-      <DiffView diff={table.diff} />
-    </details>
+    <>
+      <details className={styles.commands}>
+        <summary>{t(HOW[table.how], { file })}</summary>
+        <DiffView diff={table.diff} />
+      </details>
+      {table.include !== undefined && (
+        <details className={styles.commands}>
+          <summary>{t(table.how === 'remove' ? 'deploy.saving.includeRemoved' : 'deploy.saving.include', { file: table.include.file, included: file })}</summary>
+          <DiffView diff={table.include.diff} />
+        </details>
+      )}
+    </>
   );
 }
 

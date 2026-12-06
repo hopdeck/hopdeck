@@ -16,10 +16,13 @@ interface FormDialogProps {
   /** Adds the edit to the pending changes; the form shows its problems first, if it has any. */
   onSave(): void;
   onClose(): void;
+  /** What saving does, beside the buttons, and the save button's label; by default, those of the changes collected on OpenWrt. */
+  note?: string;
+  saveLabel?: string;
 }
 
 /** A form for one section of the firewall; saving adds to the changes collected for review, nothing goes to the router yet. */
-export function FormDialog({ open, opening, title, intro, children, onSave, onClose }: FormDialogProps) {
+export function FormDialog({ open, opening, title, intro, children, onSave, onClose, note, saveLabel }: FormDialogProps) {
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
 
@@ -40,7 +43,7 @@ export function FormDialog({ open, opening, title, intro, children, onSave, onCl
         <div className={editor.fields}>{children}</div>
       </div>
       <div className={editor.dialogFooter}>
-        <span className={editor.note}>{t('uci.form.later')}</span>
+        <span className={editor.note}>{note ?? t('uci.form.later')}</span>
         <span className={editor.spacer} />
         <button type="button" className="btn" onClick={onClose}>
           {t('common.cancel')}
@@ -54,7 +57,7 @@ export function FormDialog({ open, opening, title, intro, children, onSave, onCl
             requestAnimationFrame(() => dialog.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus());
           }}
         >
-          {t('uci.form.save')}
+          {saveLabel ?? t('uci.form.save')}
         </button>
       </div>
     </dialog>

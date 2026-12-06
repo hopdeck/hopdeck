@@ -31,6 +31,7 @@ import { changedTables } from '../firewall/ruleset/model.ts';
 import { PacketPathView } from '../firewall/ruleset/PacketPathView.tsx';
 import { NEW_TRACE_SESSION, TracePanel, type TraceSession } from '../firewall/trace/TracePanel.tsx';
 import { PacketLogPanel, type PrefixOrigin } from '../firewall/log/PacketLogPanel.tsx';
+import { GeoIpPanel } from '../geoip/GeoIpPanel.tsx';
 import { ForwardsPanel } from '../firewall/forward/ForwardsPanel.tsx';
 import { RulesetView } from '../firewall/ruleset/RulesetView.tsx';
 import { useRuleset, type RulesetState } from '../firewall/ruleset/useRuleset.ts';
@@ -500,6 +501,12 @@ export function HostView({ host, connecting, onConnect, onRemove, onUnlock, onUp
               ...(uci
                 ? []
                 : [
+                  {
+                    id: 'geoip',
+                    group: t('tabs.group.firewall'),
+                    label: t('tabs.geoip'),
+                    content: <GeoIpPanel hostId={host.id} hostName={host.name} onChanged={() => ruleset.reload()} />,
+                  },
                   {
                     id: 'history',
                     group: t('tabs.group.firewall'),

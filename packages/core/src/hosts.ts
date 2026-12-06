@@ -287,6 +287,8 @@ export interface PersistPlanTable {
   file?: string;
   /** The file before and after, unchanged runs to be folded. */
   diff: DiffLine[];
+  /** The main configuration gets (or loses) an include of `file` too: GeoIP's file where it includes no directory. */
+  include?: { file: string; diff: DiffLine[] };
   /**
    * The table cannot be changed in place, so the user decides: write it
    * whole (`diff` shows that), or leave the files as they are. differs: the

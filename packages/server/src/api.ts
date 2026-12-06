@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { HISTORY_MAX_BYTES, RSA_BITS, validMaxBytes, type Family, type KeyUse, type PersistChoices, type TableChange, type TraceFilter, type UciChange, type UciValue } from '@hopdeck/core';
+import { HISTORY_MAX_BYTES, isGeoConfig, RSA_BITS, validMaxBytes, type Family, type GeoSource, type KeyUse, type PersistChoices, type TableChange, type TraceFilter, type UciChange, type UciValue } from '@hopdeck/core';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { HostError } from './hosts/errors.ts';
 import { HostStateError, InvalidHostError, type HostManager } from './hosts/manager.ts';
@@ -177,6 +177,45 @@ const ROUTES: Route[] = [
     pattern: /^\/api\/hosts\/([^/]+)\/usage$/,
     async handle(_req, [id], ctx) {
       return { body: { usage: found(await ctx.hosts.usage(id!)) } };
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/api\/geoip\/sources$/,
+    async handle(_req, _params, ctx) {
+      return { body: { sources: await ctx.hosts.geoSources() } };
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/geoip\/sources\/(rir|dbip)\/refresh$/,
+    async handle(_req, [source], ctx) {
+      try {
+        return { body: { sources: await ctx.hosts.refreshGeo(source as GeoSource) } };
+      } catch (error) {
+        throw new ApiError(502, 'geoip-fetch-failed', error instanceof Error ? error.message : String(error));
+      }
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/api\/hosts\/([^/]+)\/geoip$/,
+    async handle(_req, [id], ctx) {
+      return { body: found(await ctx.hosts.geoState(id!)) };
+    },
+  },
+  {
+    method: 'POST',
+    pattern: /^\/api\/hosts\/([^/]+)\/geoip\/plan$/,
+    async handle(req, [id], ctx) {
+      const body = asObject(await readJson(req));
+      if (!isGeoConfig(body['config'])) throw new ApiError(400, 'invalid-body', 'config must be a GeoIP config: version 1, a source, policies and exceptions');
+      try {
+        return { body: found(await ctx.hosts.planGeo(id!, body['config'])) };
+      } catch (error) {
+        if (error instanceof HostError || error instanceof ApiError) throw error;
+        throw new ApiError(502, 'geoip-fetch-failed', error instanceof Error ? error.message : String(error));
+      }
     },
   },
   {

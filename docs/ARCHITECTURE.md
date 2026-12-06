@@ -810,6 +810,49 @@ host and of other modules can sit beside them. On OpenWrt the server refuses to 
 the nftables view, without edit actions, says why. Tracing still works, since
 its temporary table changes no verdict.
 
+## GeoIP
+
+Decided 2026-12-05 ([`core/geoip`](../packages/core/src/geoip),
+[`server/geoip`](../packages/server/src/geoip)): policies by country, which
+hopdeck turns into a table of its own.
+
+- **Data:** the panel fetches it, never the hosts, so they need no access
+  to the internet. Either the five registries' delegated-extended
+  statistics (allocated and assigned blocks; each file checked against its
+  .md5; the country a block was registered to, which the format itself
+  warns is not where it is used) or DB-IP's IP to Country Lite (monthly,
+  CC BY 4.0: the tab links to DB-IP while it is chosen). Each country's
+  IPv4 and IPv6 ranges are merged where they touch and kept in
+  `configDir/geoip/SOURCE.json`. Node tries IPv6 and IPv4 for only 250 ms
+  each by default, too short for AFRINIC from Europe; the fetch allows 3 s.
+- **Policies** (`/etc/hopdeck/geoip.json` on the host, as its history is):
+  block these countries, or let in only these; for the host (input),
+  forwarded traffic, or both; optionally for some TCP/UDP ports and
+  interfaces; for the connection states chosen, `new` by default (with
+  `established,related` a policy also cuts open connections and replies).
+- **The table** `inet hopdeck_geoip`: an interval set per policy and
+  family (nft takes `first-last` ranges directly), base chains at
+  `filter - 10` that let loopback, local networks and the exceptions pass,
+  then drop what each policy is for. Another table cannot be overruled by
+  an accept here, so this table only restricts. It is generated on the
+  server (definitions of megabytes do not go through the API) and deployed
+  as any change, with the review counting long element lists instead of
+  listing them. It goes where new tables go, except where the configuration
+  includes no directory: then into `/etc/nftables.d/hopdeck-geoip.nft`,
+  with an include added to the main file (and taken out with the table).
+- **Lockout:** the plan says which policies would drop hopdeck's own SSH
+  connection (`SSH_CONNECTION` on the host), besides the usual check of a
+  new connection and the rollback.
+- **Size:** live polling reads the ruleset with `nft -t`, without set
+  elements. One transaction of tens of thousands of ranges needs a netlink
+  buffer larger than the default `wmem_max`; nft as root enlarges it, but
+  in an unprivileged container (LXC, the test containers) it cannot, and
+  refuses ("Message too long"; about 5,000 ranges fit). nft's message says
+  to raise `wmem_max` on the host, and hopdeck shows it.
+- Not yet: refreshing the data on its own (by the panel, or by a timer on
+  the host), OpenWrt (`config ipset` with `loadfile`), and countries as a
+  match in the rule editor.
+
 ## OpenWrt through UCI
 
 Done for zones, traffic rules and port forwards (2026-10-18): the firewall

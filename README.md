@@ -10,6 +10,8 @@ only easier:
   nftables supports is out of reach.
 - Validation by the host's own `nft`, a diff before every change, atomic
   apply, and automatic rollback unless you confirm.
+- GeoIP: block countries, or let in only some, for the host, forwarded
+  traffic or some ports, from the registries' data or DB-IP's.
 - Kept changes are saved where your configuration defines each table, in
   `/etc/nftables.conf` or the files it includes, changing only what changed:
   variables, comments and the rest of the file stay as you wrote them.

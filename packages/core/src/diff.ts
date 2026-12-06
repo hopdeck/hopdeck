@@ -32,6 +32,23 @@ export function diffLines(before: string, after: string): DiffLine[] {
   return [...head, ...alignMiddle(a.slice(start, endA), b.slice(start, endB)), ...tail];
 }
 
+/**
+ * Text for a review diff: an element list of more than `limit` items is
+ * shown as how many it has, so that a set of thousands of ranges (GeoIP's)
+ * makes one line of the diff, not thousands. Element lists hold no braces.
+ */
+export function withElementsCounted(text: string, limit = 100): string {
+  return text.replace(/elements = \{([^{}]*)\}/g, (whole, inner: string) => {
+    const count = inner.split(',').filter((item) => item.trim() !== '').length;
+    return count > limit ? `elements = { … ${count} elements … }` : whole;
+  });
+}
+
+/** A line diff for review, long element lists counted, not listed: see withElementsCounted(). */
+export function reviewDiff(before: string, after: string): DiffLine[] {
+  return diffLines(withElementsCounted(before), withElementsCounted(after));
+}
+
 export function hasChanges(diff: readonly DiffLine[]): boolean {
   return diff.some((line) => line.kind !== 'same');
 }

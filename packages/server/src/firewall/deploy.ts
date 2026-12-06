@@ -4,6 +4,7 @@
 import {
   blockKey,
   diffLines,
+  reviewDiff,
   elementChangeScript,
   elementParts,
   elementProblem,
@@ -485,7 +486,7 @@ export function planTable(change: TableChange, current: CurrentTable | undefined
         throw new HostError('table-not-editable', `${label} belongs to ${ownerName(owner)}; tables of other tools cannot be adopted`);
       }
       const after = withManagedComment(current.text);
-      return { family, name, action: 'adopt', before: current.text, after, diff: diffLines(current.text, after), ...scripts(family, name, current.text, after) };
+      return { family, name, action: 'adopt', before: current.text, after, diff: reviewDiff(current.text, after), ...scripts(family, name, current.text, after) };
     }
     case 'replace': {
       checkDefinition(change.definition, family, name);
@@ -509,7 +510,7 @@ export function planTable(change: TableChange, current: CurrentTable | undefined
         action: current === undefined ? 'create' : 'replace',
         before,
         after,
-        diff: diffLines(shown === undefined ? (before ?? '') : withMarker(shown, managed), after),
+        diff: reviewDiff(shown === undefined ? (before ?? '') : withMarker(shown, managed), after),
         ...(defines.length > 0 && { defines }),
         script: byRule?.script ?? script,
         rollback,
@@ -519,7 +520,7 @@ export function planTable(change: TableChange, current: CurrentTable | undefined
     case 'delete': {
       if (current === undefined) throw new HostError('table-not-editable', `${label} does not exist`);
       if (!managed && !manualOverride) throw new HostError('table-not-editable', unmanaged);
-      return { family, name, action: 'delete', before: current.text, after: undefined, diff: diffLines(current.text, ''), ...scripts(family, name, current.text, undefined) };
+      return { family, name, action: 'delete', before: current.text, after: undefined, diff: reviewDiff(current.text, ''), ...scripts(family, name, current.text, undefined) };
     }
     case 'elements':
       return planElements(change, current, managed || manualOverride, unmanaged);

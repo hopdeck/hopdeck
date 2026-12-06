@@ -32,6 +32,7 @@ const TEXTS = new Map<string, ErrorText>([
   ['unauthorized', { title: 'error.unauthorized.title', hint: 'error.unauthorized.hint' }],
   ['internal-error', { title: 'error.internal-error.title', hint: 'error.internal-error.hint' }],
   ['backend-unreachable', { title: 'error.backend-unreachable.title', hint: 'error.backend-unreachable.hint' }],
+  ['geoip-fetch-failed', { title: 'error.geoip-fetch-failed.title', hint: 'error.geoip-fetch-failed.hint' }],
   ['invalid-ruleset', { title: 'error.invalid-ruleset.title' }],
   ['table-not-editable', { title: 'error.table-not-editable.title' }],
   ['invalid-definition', { title: 'error.invalid-definition.title' }],

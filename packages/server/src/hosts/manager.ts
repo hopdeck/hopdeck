@@ -27,6 +27,10 @@ import type {
   PersistenceStatus,
   PersistChoices,
   PersistResult,
+  GeoIpConfig,
+  GeoPlan,
+  GeoSource,
+  GeoSourceStatus,
   TableFileSource,
   Family,
   RulesetSnapshot,
@@ -37,9 +41,12 @@ import type {
   TraceView,
   UsedKey,
 } from '@hopdeck/core';
+import { blockingPolicies, GEOIP_TABLE, geoProblems, geoTable } from '@hopdeck/core';
+import { GeoData } from '../geoip/data.ts';
+import { readGeoConfig, sshClient, writeGeoConfig, type GeoHostTarget } from '../geoip/host.ts';
 import { cpuPercent, liveState, parseUsage, platform, USAGE_COMMAND, type CpuSample, type DhcpHost, type HostUsage, type UciChange, type UciConfig, type UciHistoryDetail, type UciHistoryState, type UciPlanView } from '@hopdeck/core';
 import { HostError } from './errors.ts';
-import { Deployments, firewallReadOnly, type DeployLogEntry, type DeployTarget } from '../firewall/deploy.ts';
+import { Deployments, firewallReadOnly, readTable, type DeployLogEntry, type DeployTarget } from '../firewall/deploy.ts';
 import { UciHistory, type UciHistoryTarget } from '../openwrt/uci-history.ts';
 import { automaticIncludes, configHash, dhcpHosts, readConfig, readInclude, UciPlans, type IncludeFile } from '../openwrt/uci-plans.ts';
 import { History, type HistoryTarget } from '../firewall/history.ts';
@@ -105,6 +112,8 @@ export interface HostManagerOptions {
   hostKeys?: HostKeys;
   /** Replaces the keys and agent ssh uses, for tests; started by open(). */
   sshKeys?: SshKeys;
+  /** Replaces the countries' address data, for tests; by default kept in configDir/geoip. */
+  geoData?: GeoData;
 }
 
 /** Bad input for a new host: an invalid or duplicate destination, a name too long. */
@@ -128,11 +137,15 @@ export class HostManager {
   readonly #history: History;
   readonly #sshKeys: SshKeys;
   readonly #keyLogin: KeyLogin;
+  readonly #geoData: GeoData;
+  /** GeoIP policies whose table a deployment changes: saved on the host once the change is kept. */
+  readonly #geoPending = new Map<string, { hostId: string; config: GeoIpConfig }>();
 
   private constructor(options: HostManagerOptions) {
     this.#options = options;
     this.#sshKeys = options.sshKeys ?? new SshKeys({ configFile: options.sshConfigFile, runtimeDir: options.controlDir, sshDir: options.sshDir });
     this.#keyLogin = new KeyLogin({ keys: this.#sshKeys, configFile: options.sshConfigFile });
+    this.#geoData = options.geoData ?? new GeoData({ directory: join(options.configDir, 'geoip') });
     this.#hostKeys = options.hostKeys ?? new HostKeys({ configFile: options.sshConfigFile });
     const entryOf = (hostId: string) => {
       const entry = this.#entries.get(hostId);
@@ -299,8 +312,15 @@ export class HostManager {
         return this.#deployments.refresh(id, target);
       case 'apply':
         return this.#deployments.apply(id, target);
-      case 'confirm':
-        return this.#deployments.confirm(id, target, choices);
+      case 'confirm': {
+        const view = await this.#deployments.confirm(id, target, choices);
+        const geo = this.#geoPending.get(id);
+        if (geo !== undefined && view.state === 'confirmed') {
+          this.#geoPending.delete(id);
+          await writeGeoConfig(this.#geoTarget(entry), geo.config);
+        }
+        return view;
+      }
       case 'rollback':
         return this.#deployments.rollback(id, target);
       case 'discard': {
@@ -422,6 +442,58 @@ export class HostManager {
   async persistence(id: string): Promise<PersistenceStatus | undefined> {
     const entry = this.#entries.get(id);
     return entry === undefined ? undefined : persistenceStatus(this.#persistTarget(entry));
+  }
+
+  /** What the panel has of each GeoIP source: release, age, ranges per country. */
+  geoSources(): Promise<GeoSourceStatus[]> {
+    return this.#geoData.status();
+  }
+
+  /** Fetches a GeoIP source again; the error, if any, stays in its status too. */
+  async refreshGeo(source: GeoSource): Promise<GeoSourceStatus[]> {
+    await this.#geoData.refresh(source);
+    return this.#geoData.status();
+  }
+
+  /** A host's GeoIP policies, and whether their table is there now. */
+  async geoState(id: string): Promise<{ config: GeoIpConfig; tablePresent: boolean } | undefined> {
+    const entry = this.#entries.get(id);
+    if (entry === undefined) return undefined;
+    const config = await readGeoConfig(this.#geoTarget(entry));
+    const table = await readTable(this.#access(entry), 'inet', GEOIP_TABLE);
+    return { config, tablePresent: table !== undefined };
+  }
+
+  /**
+   * Plans the table a host's GeoIP policies make, as any change is planned;
+   * the policies are saved on the host once it is kept. With no table to
+   * make or remove, the policies are saved at once. Says which policies
+   * would cut hopdeck's own SSH connection.
+   */
+  async planGeo(id: string, config: GeoIpConfig): Promise<GeoPlan | undefined> {
+    const entry = this.#entries.get(id);
+    if (entry === undefined) return undefined;
+    const dataset = await this.#geoData.dataset(config.source);
+    const problems = geoProblems(config, new Set(Object.keys(dataset.countries)));
+    if (problems.length > 0) throw new HostError('invalid-definition', `GeoIP policies with problems: ${JSON.stringify(problems)}`);
+    const definition = geoTable(config, dataset.countries);
+    const present = (await readTable(this.#access(entry), 'inet', GEOIP_TABLE)) !== undefined;
+    const client = entry.kind === 'ssh' ? await sshClient(entry.executor) : undefined;
+    const cut = client === undefined ? [] : blockingPolicies(config, dataset.countries, client.address, client.port);
+    const lockout = client === undefined || cut.length === 0 ? undefined : { ...client, policies: cut.map((policy) => policy.name || policy.id) };
+    if (definition === undefined && !present) {
+      await writeGeoConfig(this.#geoTarget(entry), config);
+      return { saved: true, ...(lockout !== undefined && { lockout }) };
+    }
+    const change: TableChange = definition === undefined ? { kind: 'delete', family: 'inet', table: GEOIP_TABLE } : { kind: 'replace', family: 'inet', table: GEOIP_TABLE, definition };
+    const deployment = await this.prepareDeployment(id, [change]);
+    if (deployment === undefined) return undefined;
+    if (deployment.state === 'planned') this.#geoPending.set(deployment.id, { hostId: id, config });
+    return { deployment, ...(lockout !== undefined && { lockout }) };
+  }
+
+  #geoTarget(entry: Entry): GeoHostTarget {
+    return { executor: entry.executor, access: this.#access(entry), platform: this.#platform(entry) };
   }
 
   /** A table as the file that defines it writes it, for the editor (`source` absent where no file does); undefined for an unknown host. */
@@ -677,9 +749,13 @@ export class HostManager {
     return liveState(parsed, new Date().toISOString());
   }
 
-  /** `nft -j list ruleset`, parsed. */
+  /**
+   * `nft -j -t list ruleset`, parsed: without the elements of sets, which
+   * counters and fingerprints do without, and which GeoIP's sets would make
+   * megabytes of every look.
+   */
   async #readJson(entry: Entry): Promise<unknown> {
-    const json = await runNft(this.#access(entry), ['-j', 'list', 'ruleset']);
+    const json = await runNft(this.#access(entry), ['-j', '-t', 'list', 'ruleset']);
     if (json.exitCode !== 0) throw new HostError('command-failed', json.stderr.trim() || `nft exited with code ${json.exitCode}`);
     return parseJson(json.stdout);
   }

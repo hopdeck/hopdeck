@@ -6,11 +6,13 @@ import {
   CHECK_TABLE_PREFIX,
   definesBefore,
   diffLines,
+  reviewDiff,
   dormantCopy,
   editElementsInFile,
   editTableInFile,
   fileRules,
   findTableInConfig,
+  GEOIP_TABLE,
   includesOf,
   isManaged,
   MANAGED_COMMENT,
@@ -372,7 +374,10 @@ async function planTables(target: PersistTarget, config: BootConfig, inputs: rea
       if (after === undefined) continue;
       const placed = place(config, family, name, after, texts);
       if (placed.problem !== undefined) entry.problem = { code: 'persistence-unavailable', detail: placed.problem };
-      else Object.assign(entry, { how: placed.how, file: placed.file, diff: diffLines(placed.before, placed.after) });
+      else {
+        Object.assign(entry, { how: placed.how, file: placed.file, diff: reviewDiff(placed.before, placed.after) });
+        if (placed.include !== undefined) entry.include = { file: config.main, diff: reviewDiff(placed.include.before, placed.include.after) };
+      }
       continue;
     }
 
@@ -386,22 +391,31 @@ async function planTables(target: PersistTarget, config: BootConfig, inputs: rea
     entry.file = path;
     if (after === undefined) {
       const removed = removeTableFromFile(text, statement);
-      Object.assign(entry, { how: 'remove', diff: diffLines(text, removed) });
-      // A file of its own that holds nothing else goes with it; the main file stays.
-      texts.set(path, path !== config.main && parseNft(removed).length === 0 ? undefined : removed);
+      Object.assign(entry, { how: 'remove', diff: reviewDiff(text, removed) });
+      // A file of its own that holds nothing else goes with it, and an include of it alone; the main file stays.
+      const empty = path !== config.main && parseNft(removed).length === 0;
+      texts.set(path, empty ? undefined : removed);
+      if (empty) {
+        const main = texts.has(config.main) ? texts.get(config.main)! : config.root.text;
+        const without = withoutInclude(main, path);
+        if (without !== main) {
+          texts.set(config.main, without);
+          entry.include = { file: config.main, diff: reviewDiff(main, without) };
+        }
+      }
       continue;
     }
 
     const defines = definesBefore(config.root, { file: site.file, statement: site.statement });
     const inPlace = await changeInPlace(target, text, statement, table, after, elements, defines, basis.shapes.get(tableKey(family, name)), shown);
     if (inPlace.text !== undefined) {
-      Object.assign(entry, { how: 'in-place', diff: diffLines(text, inPlace.text) });
+      Object.assign(entry, { how: 'in-place', diff: reviewDiff(text, inPlace.text) });
       texts.set(path, inPlace.text);
       continue;
     }
     const whole = replaceTableInFile(text, statement, after);
     entry.choice = inPlace.choice;
-    entry.diff = diffLines(text, whole);
+    entry.diff = reviewDiff(text, whole);
     if (choices[key] === 'whole') {
       entry.how = 'whole';
       texts.set(path, whole);
@@ -442,7 +456,7 @@ async function changeInPlace(
     const written = file.listing === undefined ? '' : normalizedTable(fromCopy(file.listing, family, name));
     // Blank lines tell nothing here; nft puts one after a copy's flags.
     const lines = (text: string) => text.split('\n').filter((line) => line.trim() !== '').join('\n');
-    return { choice: { reason: 'differs', detail: `the file defines ${family} ${name} other than it was live`, differences: diffLines(lines(written), lines(normalizedTable(before))) } };
+    return { choice: { reason: 'differs', detail: `the file defines ${family} ${name} other than it was live`, differences: reviewDiff(lines(written), lines(normalizedTable(before))) } };
   }
 
   const edited: FileEdit =
@@ -472,14 +486,42 @@ function place(
   name: string,
   after: string,
   texts: Map<string, string | undefined>,
-): { how: 'new-file' | 'append'; file: string; before: string; after: string; problem?: undefined } | { problem: string } {
+): { how: 'new-file' | 'append'; file: string; before: string; after: string; include?: { before: string; after: string }; problem?: undefined } | { problem: string } {
   const where = newTablePlace(config);
-  const path = where.kind === 'directory' ? where.file(family, name) : config.main;
+  // GeoIP's table, thousands of ranges, gets a file of its own even where the configuration includes no directory.
+  const own = where.kind === 'main' && family === 'inet' && name === GEOIP_TABLE;
+  const path = where.kind === 'directory' ? where.file(family, name) : own ? GEOIP_FILE : config.main;
   const existing = texts.has(path) ? texts.get(path) : config.files.get(path)?.text;
   if (existing !== undefined && tableIn(existing, family, name, true) !== undefined) return { problem: `${path} already has a block for ${family} ${name}` };
   const text = appendTable(existing ?? '', after);
   texts.set(path, text);
-  return { how: where.kind === 'directory' && existing === undefined ? 'new-file' : 'append', file: path, before: existing ?? '', after: text };
+  const how = (where.kind === 'directory' || own) && existing === undefined ? 'new-file' : 'append';
+  if (!own) return { how, file: path, before: existing ?? '', after: text };
+  const main = texts.has(config.main) ? texts.get(config.main)! : config.root.text;
+  const included = includesOf(main, parseNft(main)).some((include) => includePath(include.path) === path);
+  if (included) return { how, file: path, before: existing ?? '', after: text };
+  const withInclude = `${main.replace(/\n*$/, '')}\n\n# Added by hopdeck: its GeoIP table, made from the policies in its GeoIP tab.\ninclude "${path}"\n`;
+  texts.set(config.main, withInclude);
+  return { how, file: path, before: existing ?? '', after: text, include: { before: main, after: withInclude } };
+}
+
+/** Where GeoIP's table goes on a host whose configuration includes no directory. */
+const GEOIP_FILE = '/etc/nftables.d/hopdeck-geoip.nft';
+
+/** The main file without the include statements that load exactly `path`, with a comment hopdeck put above them. */
+function withoutInclude(main: string, path: string): string {
+  const lines = main.split('\n');
+  const kept: string[] = [];
+  for (const line of lines) {
+    const include = /^\s*include\s+"([^"]+)"\s*;?\s*$/.exec(line);
+    if (include !== null && includePath(include[1]!) === path) {
+      if (kept.at(-1)?.startsWith('# Added by hopdeck: its GeoIP table,')) kept.pop();
+      if (kept.at(-1) === '') kept.pop();
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join('\n');
 }
 
 /** The block of a table in a file's text; with `any`, an empty one too. */

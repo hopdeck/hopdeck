@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- GeoIP: policies by country in a GeoIP tab: block traffic from some
+  countries, or let in only traffic from some, to the host, forwarded
+  through it, or both; for some ports and interfaces only, and for the
+  connection states chosen (new ones by default). hopdeck makes them into a
+  table of its own, `inet hopdeck_geoip`, which runs before the host's
+  tables and can only drop; loopback, local networks and the addresses
+  listed as never blocked pass first. The countries' ranges come from the
+  five registries' statistics (checked against their .md5) or from DB-IP's
+  IP to Country Lite, fetched and merged by the panel, never by the hosts;
+  the policies are kept on the host. The table has a file of its own, which
+  the configuration includes. The review warns when a policy would drop
+  hopdeck's own SSH connection.
+
 ## 0.5.0 (2026-12-05)
 
 ### Added
