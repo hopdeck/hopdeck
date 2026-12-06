@@ -14,6 +14,7 @@ import {
   type GeoPolicy,
   type GeoSource,
   type GeoSourceStatus,
+  type UciPlanView,
 } from '@hopdeck/core';
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api.ts';
@@ -23,12 +24,15 @@ import { AlertIcon, CheckIcon, EditIcon, InfoIcon, PlusIcon, RefreshIcon, TrashI
 import { useI18n } from '../i18n/I18nProvider.tsx';
 import { DeploymentDialog } from '../firewall/deploy/DeploymentDialog.tsx';
 import table from '../openwrt/OpenWrt.module.css';
+import { UciPlanDialog } from '../openwrt/UciPlanDialog.tsx';
 import { countryName, geoProblemText, GeoPolicyDialog } from './GeoPolicyDialog.tsx';
 import styles from './GeoIp.module.css';
 
 interface GeoIpPanelProps {
   hostId: string;
   hostName: string;
+  /** On OpenWrt, the firewall's zones: the policies become UCI sections of fw4's, for these zones. */
+  zones?: string[] | undefined;
   /** After a kept change, the rules are read again. */
   onChanged(): void;
 }
@@ -38,7 +42,7 @@ interface GeoIpPanelProps {
  * inet hopdeck_geoip, that can only drop. The countries' ranges come from the
  * registries or DB-IP, fetched by the panel; the policies are kept on the host.
  */
-export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
+export function GeoIpPanel({ hostId, hostName, zones, onChanged }: GeoIpPanelProps) {
   const { t, locale } = useI18n();
   const [saved, setSaved] = useState<GeoHostState>();
   const [config, setConfig] = useState<GeoIpConfig>(emptyGeoConfig());
@@ -49,6 +53,8 @@ export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
   const [error, setError] = useState<ErrorInfo>();
   const [notice, setNotice] = useState<string>();
   const [deploy, setDeploy] = useState<{ view: DeploymentView; lockout?: GeoPlan['lockout'] }>();
+  const [uciDeploy, setUciDeploy] = useState<{ view: UciPlanView; lockout?: GeoPlan['lockout'] }>();
+  const uci = zones !== undefined;
   const base = `/hosts/${encodeURIComponent(hostId)}/geoip`;
 
   const load = useCallback(async () => {
@@ -121,6 +127,7 @@ export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
     try {
       const plan = await api.post<GeoPlan>(`${base}/plan`, { config: full });
       if (plan.deployment !== undefined) setDeploy({ view: plan.deployment, ...(plan.lockout !== undefined && { lockout: plan.lockout }) });
+      else if (plan.uciPlan !== undefined) setUciDeploy({ view: plan.uciPlan, ...(plan.lockout !== undefined && { lockout: plan.lockout }) });
       else {
         setNotice(t('geoip.savedOnly'));
         await load();
@@ -139,15 +146,16 @@ export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
     [
       policy.hooks.map((hook) => t(`geoip.hook.short.${hook}`)).join(', '),
       policy.ports === undefined ? '' : `${policy.ports.protocols.join('+')} ${policy.ports.ports}`,
-      policy.interfaces.length === 0 ? '' : policy.interfaces.join(', '),
-      policy.ctStates.length === 0 ? t('geoip.allStates') : `ct ${policy.ctStates.join(',')}`,
+      ...(uci
+        ? [(policy.zones ?? []).length === 0 ? 'wan' : policy.zones!.join(', ')]
+        : [policy.interfaces.length === 0 ? '' : policy.interfaces.join(', '), policy.ctStates.length === 0 ? t('geoip.allStates') : `ct ${policy.ctStates.join(',')}`]),
     ].filter((part) => part !== '');
 
   if (saved === undefined) return error === undefined ? <p className={table.note}>{t('geoip.loading')}</p> : <ErrorCallout error={error} />;
 
   return (
     <div className={table.panel}>
-      <p className={table.note}>{t('geoip.intro')}</p>
+      <p className={table.note}>{t(uci ? 'geoip.intro.uci' : 'geoip.intro')}</p>
 
       <section className={`card ${styles.source}`}>
         <h3 className={styles.heading}>{t('geoip.source')}</h3>
@@ -262,7 +270,8 @@ export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
       <section className={`card ${styles.source}`}>
         <h3 className={styles.heading}>{t('geoip.refreshMode')}</h3>
         <div className={styles.sources}>
-          {GEO_REFRESH.map((mode) => (
+          {/* OpenWrt has no timer of hopdeck's: fw4 reads the sets' files, which the panel writes. */}
+          {GEO_REFRESH.filter((mode) => !uci || mode !== 'host').map((mode) => (
             <label key={mode} className={styles.sourceOption}>
               <input type="radio" name="geo-refresh" checked={config.refresh === mode} onChange={() => setConfig((current) => ({ ...current, refresh: mode }))} />
               <span>
@@ -322,7 +331,7 @@ export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
 
       <div className={table.bar}>
         <span className={table.note}>
-          {saved.tablePresent ? t('geoip.tablePresent') : t('geoip.tableAbsent')}
+          {uci ? t(saved.tablePresent ? 'geoip.uci.present' : 'geoip.uci.absent') : t(saved.tablePresent ? 'geoip.tablePresent' : 'geoip.tableAbsent')}
           {changed && ` ${t('geoip.unsaved')}`}
         </span>
         <button type="button" className="btn btn-primary" disabled={busy !== undefined || problems.length > 0 || (!changed && !outOfStep)} onClick={() => void review()}>
@@ -340,10 +349,34 @@ export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
           isNew={dialog.isNew}
           opening={dialog.opening}
           countries={source?.countries}
+          zones={zones}
           onSave={(policy) => setPolicies(dialog.isNew ? [...config.policies, policy] : config.policies.map((other) => (other.id === policy.id ? policy : other)))}
           onClose={() => setDialog(undefined)}
         />
       )}
+      <UciPlanDialog
+        hostId={hostId}
+        hostName={hostName}
+        changes={undefined}
+        base={undefined}
+        prepared={uciDeploy?.view}
+        warning={
+          uciDeploy?.lockout !== undefined ? (
+            <Callout tone="danger" icon={<AlertIcon />} title={t('geoip.lockout', { address: uciDeploy.lockout.address, policies: uciDeploy.lockout.policies.join(', ') })} role="alert">
+              {t('geoip.lockoutHint')}
+            </Callout>
+          ) : uciDeploy !== undefined ? (
+            <Callout tone="info" icon={<InfoIcon />} title={t('geoip.uci.deployNote')} />
+          ) : undefined
+        }
+        onClose={(result) => {
+          setUciDeploy(undefined);
+          if (result.view !== undefined && result.view.state !== 'planned' && result.view.state !== 'invalid') {
+            onChanged();
+            void load();
+          }
+        }}
+      />
       <DeploymentDialog
         hostId={hostId}
         hostName={hostName}

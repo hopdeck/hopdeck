@@ -257,14 +257,16 @@ export function openwrtFirewall(config: UciConfig): OpenWrtFirewall {
         break;
       case 'include': {
         const path = option('path');
+        const type = option('type') ?? 'script';
         firewall.includes.push({
           section,
-          type: option('type') ?? 'script',
+          type,
           path,
           position: option('position'),
           chain: option('chain'),
           enabled,
-          managed: section.name.startsWith(INCLUDE_SECTION_PREFIX) && path !== undefined && path.startsWith(`${INCLUDE_DIRECTORY}/`),
+          // hopdeck's nftables files; its GeoIP loader is a script of its own, which the GeoIP tab keeps.
+          managed: type === 'nftables' && section.name.startsWith(INCLUDE_SECTION_PREFIX) && path !== undefined && path.startsWith(`${INCLUDE_DIRECTORY}/`),
         });
         break;
       }

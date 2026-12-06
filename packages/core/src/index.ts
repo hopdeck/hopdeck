@@ -36,3 +36,4 @@ export * from './openwrt/log-origin.ts';
 export * from './geoip/data.ts';
 export * from './geoip/config.ts';
 export * from './geoip/host-update.ts';
+export * from './geoip/openwrt.ts';

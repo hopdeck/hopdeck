@@ -230,3 +230,26 @@ export function rangeBounds(range: string): { v6: boolean; start: bigint; end: b
   const start = parsed.value & ~span & ((1n << BigInt(bits)) - 1n);
   return { v6: parsed.v6, start, end: start + span };
 }
+
+/**
+ * A set's ranges, merged, with `minus` taken out of them and `plus` added,
+ * written as nft takes them in a set: a prefix where a range is one, else
+ * first-last. All of one family, that of the first.
+ */
+export function setRanges(ranges: readonly string[], options: { plus?: readonly string[]; minus?: readonly string[] } = {}): string[] {
+  const bounds = (items: readonly string[]) => items.flatMap((item) => (rangeBounds(item) === undefined ? [] : [rangeBounds(item)!]));
+  const all = bounds([...ranges, ...(options.plus ?? [])]);
+  if (all.length === 0) return [];
+  const v6 = all[0]!.v6;
+  let merged = merge(all.filter((bound) => bound.v6 === v6).map((bound): Range => [bound.start, bound.end]));
+  for (const cut of bounds(options.minus ?? []).filter((bound) => bound.v6 === v6)) {
+    merged = merged.flatMap(([start, end]): Range[] => {
+      if (cut.end < start || cut.start > end) return [[start, end]];
+      return [
+        ...(cut.start > start ? [[start, cut.start - 1n] as Range] : []),
+        ...(cut.end < end ? [[cut.end + 1n, end] as Range] : []),
+      ];
+    });
+  }
+  return merged.map((range) => rangeText(range, v6));
+}

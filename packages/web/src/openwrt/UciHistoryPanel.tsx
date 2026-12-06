@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { diffLines, hasChanges, uciRestoreChanges, type UciChange, type UciHistoryDetail, type UciHistoryState, type UciHistoryVersion } from '@hopdeck/core';
+import { diffLines, GEOIP_SECTION_PREFIX, hasChanges, uciRestoreChanges, type UciChange, type UciHistoryDetail, type UciHistoryState, type UciHistoryVersion } from '@hopdeck/core';
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api.ts';
 import { ErrorCallout, toErrorInfo, type ErrorInfo } from '../components/ErrorCallout.tsx';
@@ -164,6 +164,9 @@ export function UciHistoryPanel({ hostId, state, onRestore }: UciHistoryPanelPro
               </header>
 
               <Author version={version} onSelect={setSelected} />
+              {[...(state.base?.sections ?? []), ...(detail?.config.sections ?? [])].some((section) => section.name.startsWith(GEOIP_SECTION_PREFIX)) && (
+                <p className={styles.note}>{t('uci.history.geoKept')}</p>
+              )}
 
               {detailError !== undefined && <ErrorCallout error={detailError} />}
               {detail === undefined || (previous !== undefined && earlier === undefined) ? (

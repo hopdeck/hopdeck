@@ -2,6 +2,11 @@
 // Copyright (C) 2026 Mateusz T (Tenir)
 
 import {
+  GEOIP_LOADER,
+  GEOIP_LOADER_SCRIPT,
+  GEOIP_SET_NAME,
+  geoSetFileOf,
+  geoSetFileVersion,
   includeVersion,
   INCLUDE_DIRECTORY,
   mergeHosts,
@@ -14,6 +19,8 @@ import {
   parseUciGet,
   sectionLabel,
   uciCall,
+  unusedGeoSets,
+  withElementsCounted,
   type UciChange,
   type UciConfig,
   type UciPlanView,
@@ -59,6 +66,8 @@ export interface IncludeFile {
 
 /** The most an include file may hold. */
 export const MAX_INCLUDE_BYTES = 1024 * 1024;
+/** The most a GeoIP set's file of networks may hold: a large country's, from DB-IP, is a few MB. */
+export const MAX_GEO_SET_BYTES = 16 * 1024 * 1024;
 
 /**
  * Changes of OpenWrt's UCI configuration, as LuCI makes them: staged in a
@@ -121,8 +130,11 @@ export class UciPlans {
     const files = options.files ?? [];
     if (files.length > 0 && config !== 'firewall') throw new HostError('invalid-definition', 'only the firewall has include files');
     for (const file of files) {
-      if (includeVersion(file.path) === undefined) throw new HostError('invalid-definition', `not a path of hopdeck's for an include: ${file.path}`);
-      if (Buffer.byteLength(file.content) > MAX_INCLUDE_BYTES || file.content.includes('\0')) throw new HostError('invalid-definition', `${file.path} is too large, or not text`);
+      const geo = geoSetFileVersion(file.path) !== undefined;
+      if (!geo && includeVersion(file.path) === undefined) throw new HostError('invalid-definition', `not a path of hopdeck's for an include: ${file.path}`);
+      if (Buffer.byteLength(file.content) > (geo ? MAX_GEO_SET_BYTES : MAX_INCLUDE_BYTES) || file.content.includes('\0')) {
+        throw new HostError('invalid-definition', `${file.path} is too large, or not text`);
+      }
     }
     // The files go first: the changes point to them, and fw4 reads them when the changes are applied.
     let written: string[];
@@ -221,6 +233,9 @@ export class UciPlans {
     if ((await configHash(target, view.config)) !== plan.hashBefore) {
       throw new HostError('ruleset-changed', `/etc/config/${view.config} changed after this plan was made, in LuCI or elsewhere; prepare it again`);
     }
+    // A GeoIP set left by a plan rpcd rolled back may have the name of one this plan makes: fw4 would add to its networks.
+    await removeUnusedGeoSets(target).catch(() => undefined);
+    if (view.config === 'firewall') await fillGeoSets(target, session);
     const before = await fw4Table(target);
     await ubus(target, 'uci', 'apply', { rollback: true, timeout: view.safety.seconds, ubus_rpc_session: session }).catch((error: unknown) => {
       if (error instanceof HostError && /Permission denied/i.test(error.detail)) {
@@ -277,7 +292,10 @@ export class UciPlans {
     await closeSession(target, session, view.config).catch(() => undefined);
     await this.#record(view, 'confirmed');
     // Versions of includes that nothing points to any more go, now that the change is kept.
-    if (view.config === 'firewall') await removeUnusedIncludes(target).catch(() => undefined);
+    if (view.config === 'firewall') {
+      await removeUnusedIncludes(target).catch(() => undefined);
+      await removeUnusedGeoSets(target).catch(() => undefined);
+    }
     if (view.config === 'firewall' && this.#recordKept !== undefined) view.recorded = await this.#recordKept(view, target);
     return view;
   }
@@ -288,6 +306,7 @@ export class UciPlans {
       const plan = this.#require(id, 'awaiting-confirmation');
       await ubus(target, 'uci', 'rollback', { ubus_rpc_session: plan.session });
       await runAsRoot(target.access, [FW4, 'reload']).catch(() => undefined);
+      await removeUnusedGeoSets(target).catch(() => undefined);
       return this.#rolledBack(plan, target, 'user', '');
     });
   }
@@ -324,6 +343,7 @@ export class UciPlans {
     );
     if (!undone) return view; // rpcd rolls back at the deadline all the same.
     await runAsRoot(target.access, [FW4, 'reload']).catch(() => undefined);
+    await removeUnusedGeoSets(target).catch(() => undefined);
     view.state = 'rolled-back';
     delete view.deadline;
     await closeSession(target, session, view.config).catch(() => undefined);
@@ -338,8 +358,9 @@ export class UciPlans {
     view.outcome = { reason, detail };
     delete view.deadline;
     await closeSession(target, session, view.config).catch(() => undefined);
-    // The configuration back as it was points to none of the files this plan wrote.
+    // The configuration back as it was points to none of the files this plan wrote, nor to its sets.
     await removeFiles(target, plan.written).catch(() => undefined);
+    if (view.config === 'firewall') await removeUnusedGeoSets(target).catch(() => undefined);
     await this.#record(view, 'rolled-back', reason === 'timeout' ? `not confirmed in time. ${detail}`.trim() : 'by the user');
     return view;
   }
@@ -445,7 +466,7 @@ async function pendingElsewhere(target: DeployTarget, config: string, session: s
  */
 async function writeIncludes(target: DeployTarget, files: readonly IncludeFile[]): Promise<string[]> {
   if (files.length === 0) return [];
-  const used = new Set(openwrtFirewall(await readConfig(target, 'firewall', undefined)).includes.map((include) => include.path));
+  const used = new Set(filesInUse(await readConfig(target, 'firewall', undefined)));
   const written: string[] = [];
   for (const file of files) {
     const there = await runAsRoot(target.access, ['cat', file.path]);
@@ -467,11 +488,75 @@ async function removeFiles(target: DeployTarget, paths: readonly string[]): Prom
   await runAsRoot(target.access, ['rm', '-f', '--', ...paths]);
 }
 
-/** Removes the files in hopdeck's include directory that no include of the kept configuration points to. */
+/** The files of hopdeck's the kept configuration points to: its includes, and the files of its IP sets (GeoIP's). */
+function filesInUse(config: UciConfig): string[] {
+  const includes = openwrtFirewall(config).includes.flatMap((include) => (include.path === undefined ? [] : [include.path]));
+  const sets = config.sections.flatMap((section) => {
+    const file = section.type === 'ipset' ? (section.options['loadfile'] ?? geoSetFileOf(section.options['name'])) : undefined;
+    return typeof file === 'string' ? [file] : [];
+  });
+  return [...includes, ...sets];
+}
+
+/** Removes the files in hopdeck's include directory that nothing of the kept configuration points to, GeoIP's loader among them. */
 async function removeUnusedIncludes(target: DeployTarget): Promise<void> {
-  const used = openwrtFirewall(await readConfig(target, 'firewall', undefined)).includes.flatMap((include) => (include.path === undefined ? [] : [include.path]));
-  const script = `for f in ${INCLUDE_DIRECTORY}/*.nft; do [ -f "$f" ] || continue; keep=0; for k in "$@"; do [ "$f" = "$k" ] && keep=1; done; [ "$keep" = 1 ] || rm -f -- "$f"; done`;
+  const used = filesInUse(await readConfig(target, 'firewall', undefined));
+  const script = `for f in ${INCLUDE_DIRECTORY}/*.nft ${INCLUDE_DIRECTORY}/geo_*.txt ${GEOIP_LOADER}; do [ -f "$f" ] || continue; keep=0; for k in "$@"; do [ "$f" = "$k" ] && keep=1; done; [ "$keep" = 1 ] || rm -f -- "$f"; done`;
   await runAsRoot(target.access, ['sh', '-c', script, 'sh', ...used]);
+}
+
+/**
+ * Makes and fills the GeoIP sets the staged configuration names that fw4's
+ * table does not have yet, before the change is applied: fw4's reload then
+ * points the rules to full sets in one transaction. They are declared as
+ * fw4 declares them, and filled by the loader, in chunks.
+ */
+async function fillGeoSets(target: DeployTarget, session: string): Promise<void> {
+  const staged = await readConfig(target, 'firewall', session);
+  const sets = staged.sections.filter((section) => section.type === 'ipset' && typeof section.options['name'] === 'string' && GEOIP_SET_NAME.test(section.options['name']));
+  if (sets.length === 0) return;
+  // hopdeck's version of the loader, which fw4 runs too once the change is applied.
+  const loader = await runAsRoot(target.access, ['cat', GEOIP_LOADER]);
+  if (loader.exitCode !== 0 || loader.stdout !== GEOIP_LOADER_SCRIPT) {
+    const write = await runAsRoot(target.access, ['sh', '-c', 'umask 077 && mkdir -p "$(dirname "$1")" && cat > "$1.hopdeck-new" && chmod 700 "$1.hopdeck-new" && mv -f "$1.hopdeck-new" "$1"', 'sh', GEOIP_LOADER], {
+      stdin: GEOIP_LOADER_SCRIPT,
+    });
+    if (write.exitCode !== 0) throw new HostError('command-failed', `writing ${GEOIP_LOADER}: ${write.stderr.trim()}`);
+  }
+  const there = new Set(await fw4SetNames(target));
+  const declare = sets
+    .filter((section) => !there.has(section.options['name'] as string))
+    .map((section) => {
+      const comment = typeof section.options['comment'] === 'string' ? ` comment ${JSON.stringify(section.options['comment'])};` : '';
+      const type = section.options['family'] === 'ipv6' ? 'ipv6_addr' : 'ipv4_addr';
+      return `add set inet fw4 ${section.options['name'] as string} {${comment} type ${type}; auto-merge; flags interval; }\n`;
+    })
+    .join('');
+  if (declare !== '') {
+    const made = await runAsRoot(target.access, [target.access.nftPath, '-f', '-'], { stdin: declare });
+    if (made.exitCode !== 0) throw new HostError('command-failed', `making the GeoIP sets: ${made.stderr.trim()}`);
+  }
+  const filled = await runAsRoot(target.access, ['sh', GEOIP_LOADER]);
+  if (filled.exitCode !== 0) throw new HostError('command-failed', `filling the GeoIP sets: ${`${filled.stderr}${filled.stdout}`.trim() || `exit code ${filled.exitCode}`}`);
+}
+
+/** The names of the sets in fw4's table. */
+async function fw4SetNames(target: DeployTarget): Promise<string[]> {
+  const listed = await runAsRoot(target.access, [target.access.nftPath, '-t', '-j', 'list', 'sets', 'inet']);
+  if (listed.exitCode !== 0) return [];
+  return ((JSON.parse(listed.stdout) as { nftables?: { set?: { table?: string; name?: string } }[] }).nftables ?? []).flatMap((item) =>
+    item.set?.table === 'fw4' && typeof item.set.name === 'string' ? [item.set.name] : [],
+  );
+}
+
+/**
+ * Removes hopdeck's GeoIP sets from fw4's table that the committed
+ * configuration does not name: fw4's reload leaves them (see unusedGeoSets).
+ * A set a rule still uses cannot be removed, and stays.
+ */
+async function removeUnusedGeoSets(target: DeployTarget): Promise<void> {
+  const unused = unusedGeoSets(await readConfig(target, 'firewall', undefined), await fw4SetNames(target));
+  for (const name of unused) await runAsRoot(target.access, [target.access.nftPath, 'delete', 'set', 'inet', 'fw4', name]);
 }
 
 /**
@@ -508,10 +593,14 @@ export async function dhcpHosts(target: DeployTarget): Promise<DhcpHost[]> {
   return mergeHosts(leases, hosts);
 }
 
-/** The table fw4 made, as nft lists it without counter values, which a reload sets to zero; empty when there is none. */
+/**
+ * The table fw4 made, as nft lists it without counter values, which a reload
+ * sets to zero; empty when there is none. Long element lists (GeoIP's sets)
+ * are counted, not listed: the review shows the rest.
+ */
 async function fw4Table(target: DeployTarget): Promise<string> {
   const result = await runAsRoot(target.access, [target.access.nftPath, '-s', 'list', 'table', 'inet', 'fw4']);
-  return result.exitCode === 0 ? result.stdout : '';
+  return result.exitCode === 0 ? withElementsCounted(result.stdout) : '';
 }
 
 function labelOf(section: string, after: UciConfig, before: UciConfig): string {

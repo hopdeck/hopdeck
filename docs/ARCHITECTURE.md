@@ -870,8 +870,46 @@ hopdeck turns into a table of its own.
   checks no SSH address: the timer is for hosts that fetch on their own.
   Tested with dash and mawk, busybox, and on the test VMs with the real
   data.
-- Not yet: OpenWrt (`config ipset` with `loadfile`), and countries as a
-  match in the rule editor.
+- **OpenWrt** (2026-12-06, [`core/geoip/openwrt.ts`](../packages/core/src/geoip/openwrt.ts)):
+  fw4's own sections rather than a table of hopdeck's, so that LuCI shows
+  them and everything goes through a UCI plan with rpcd's rollback. Per
+  policy and family a `config ipset` (`hopdeck_geo_p1_v4`, matching
+  `src_net`), and per hook and zone a `config rule` that drops what is (or
+  is not) in the set, `proto all` or the policy's ports, moved first among
+  the rules. Zones take the place of interfaces (wan when none is picked);
+  there are no connection states, as fw4 lets packets of open connections
+  through before its rules.
+  - The sets' networks are not fw4's to load. Its `loadfile` puts them into
+    the whole ruleset as text, which nft parses in one transaction: on the
+    test VM of 128 MB, 20,000 networks got fw4's reload killed for want of
+    memory, while the kernel itself needs little for them and nft takes
+    them a thousand at a time with ease. So fw4 declares each set empty,
+    and its networks, merged ranges as nft writes them (`first-last` where
+    no prefix fits, fewer elements than prefixes), are added from a file in
+    chunks.
+  - fw4's reload keeps what a set has, and leaves sets the configuration no
+    longer has (on nft 1.1.1 `flush table` keeps sets). So each version of a
+    set's networks is a set and a file of its own: `geo_p1_v4_3`, from
+    `/etc/hopdeck/fw4/geo_p1_v4.3.txt`. Before a plan is applied, hopdeck
+    declares the sets it names that fw4's table lacks, as fw4 does, and
+    fills them; fw4's reload then points the rules to full sets in one
+    transaction. When rpcd rolls back, with hopdeck or without, the
+    configuration names the sets before, which still have the networks
+    before. hopdeck deletes the sets nothing names before it applies, after
+    a change is kept and after a rollback; unused files go when a change is
+    kept.
+  - A loader, `/etc/hopdeck/fw4/geo-load.sh` (busybox sh and awk), fills the
+    sets; a `config include` of type script has fw4 run it after each start
+    and reload (fw4 runs script includes, unlike what was thought here
+    before). It fills only a set it has not filled since fw4 made it, by its
+    handle, kept in `/var/run`: at boot, or after `fw4 restart`, the sets
+    are empty for the seconds it takes.
+  - A history version is restored without GeoIP's sections, which stay as
+    they are: the history keeps no set files (megabytes, on a router's
+    flash), and the tab owns them. The panel refreshes OpenWrt hosts as any
+    other; there is no timer on the router. Tested in the OpenWrt container
+    and on the OpenWrt 24.10 and 25.12 VMs, with 20,000 networks on 128 MB.
+- Not yet: countries as a match in the rule editor.
 
 ## OpenWrt through UCI
 

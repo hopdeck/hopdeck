@@ -3,7 +3,11 @@
 
 import { describe, expect, it } from 'vitest';
 import { blockingPolicies, emptyGeoConfig, geoProblems, geoTable, newGeoPolicy, parseGeoConfig, type GeoIpConfig } from './config.ts';
-import { formatAddress, inRanges, mergedCountries, parseAddress, rangeBounds, readDbIp, readRirStats } from './data.ts';
+import { setRanges, formatAddress, inRanges, mergedCountries, parseAddress, rangeBounds, readDbIp, readRirStats } from './data.ts';
+import { geoSetFileOf, geoUciChanges, unusedGeoSets } from './openwrt.ts';
+import { previewUci } from '../openwrt/uci-edit.ts';
+import { parseUciGet } from '../openwrt/uci.ts';
+import { uciRestoreChanges } from '../openwrt/uci-restore.ts';
 
 /** As the registries print it: a version line, summaries, records of every kind and status. */
 const RIPE = `2|ripencc|1796425199|261441|19700101|20261204|+0100
@@ -112,5 +116,85 @@ describe('GeoIP config', () => {
     expect(geoProblems(config, new Set(['PL', 'DE']))).toEqual([]);
     expect(parseGeoConfig(JSON.stringify(config))).toEqual(config);
     expect(parseGeoConfig('not json')).toEqual(emptyGeoConfig());
+  });
+});
+
+describe('GeoIP on OpenWrt', () => {
+  it('merges a set’s ranges, taking out or adding what is never blocked', () => {
+    expect(setRanges(['192.0.2.0-192.0.2.255', '198.51.100.0/23'])).toEqual(['192.0.2.0/24', '198.51.100.0/23']);
+    expect(setRanges(['10.0.0.1-10.0.0.6', '10.0.0.7'])).toEqual(['10.0.0.1-10.0.0.7']);
+    expect(setRanges(['192.0.2.0/24'], { minus: ['192.0.2.128/25'] })).toEqual(['192.0.2.0/25']);
+    expect(setRanges(['192.0.2.0/24'], { minus: ['192.0.2.7'] })).toEqual(['192.0.2.0-192.0.2.6', '192.0.2.8-192.0.2.255']);
+    expect(setRanges(['192.0.2.0/25'], { plus: ['192.0.2.128/25'] })).toEqual(['192.0.2.0/24']);
+    expect(setRanges(['2001:db8::/32'], { minus: ['2001:db8::/33'] })).toEqual(['2001:db8:8000::/33']);
+  });
+
+  const firewall = parseUciGet(
+    'firewall',
+    JSON.stringify({
+      values: {
+        wan: { '.anonymous': false, '.type': 'zone', '.name': 'wan', '.index': 0, name: 'wan' },
+        ssh: { '.anonymous': true, '.type': 'rule', '.name': 'cfg01', '.index': 1, name: 'Allow-SSH', src: 'wan', dest_port: '22', target: 'ACCEPT' },
+      },
+    }),
+  );
+  const geo: GeoIpConfig = { ...emptyGeoConfig(), exceptions: ['203.0.113.7'], policies: [{ ...newGeoPolicy('p1'), name: 'SSH from PL', kind: 'allow', countries: ['PL'], hooks: ['input'], ports: { protocols: ['tcp'], ports: '22' } }] };
+  const countries = { PL: { v4: ['2.56.68.0-2.56.71.255'], v6: ['2a01:110::/29'] } };
+
+  it('adds a set of each family with a file of its networks, and rules that drop, first among the rules', () => {
+    const { changes, files } = geoUciChanges(firewall, geo, countries, new Map());
+    expect(files.map((file) => file.path)).toEqual(['/etc/hopdeck/fw4/geo_p1_v4.1.txt', '/etc/hopdeck/fw4/geo_p1_v6.1.txt']);
+    // Only from Poland: the exception and the local networks are let in too.
+    expect(files[0]!.content.split('\n')).toEqual(expect.arrayContaining(['2.56.68.0/22', '203.0.113.7', '192.168.0.0/16']));
+    expect(changes).toContainEqual({
+      kind: 'add',
+      type: 'rule',
+      name: 'hopdeck_geo_p1_in_wan_v4',
+      values: { name: 'GeoIP: SSH from PL (to the router, wan, IPv4)', src: 'wan', family: 'ipv4', proto: ['tcp'], dest_port: '22', ipset: '!geo_p1_v4_1', target: 'DROP' },
+    });
+    expect(changes).toContainEqual(expect.objectContaining({ kind: 'add', type: 'ipset', name: 'hopdeck_geo_p1_v6', values: { name: 'geo_p1_v6_1', comment: 'hopdeck GeoIP: SSH from PL', family: 'ipv6', match: ['src_net'] } }));
+    // fw4 runs the loader after it loads, for the sets it made anew.
+    expect(changes).toContainEqual({ kind: 'add', type: 'include', name: 'hopdeck_geo_load', values: { type: 'script', path: '/etc/hopdeck/fw4/geo-load.sh' } });
+    expect(geoSetFileOf('geo_p1_v6_1')).toBe('/etc/hopdeck/fw4/geo_p1_v6.1.txt');
+    const order = changes.at(-1)!;
+    expect(order.kind).toBe('order');
+    const preview = previewUci(firewall, changes);
+    expect(preview.sections.filter((section) => section.type === 'rule').map((section) => section.name)).toEqual(['hopdeck_geo_p1_in_wan_v4', 'hopdeck_geo_p1_in_wan_v6', 'cfg01']);
+  });
+
+  it('changes nothing for the same networks, takes the next file for others, and removes what no policy wants', () => {
+    const first = geoUciChanges(firewall, geo, countries, new Map());
+    const applied = previewUci(firewall, first.changes);
+    const kept = new Map(first.files.map((file) => [file.path, file.content]));
+    expect(geoUciChanges(applied, geo, countries, kept)).toEqual({ changes: [], files: [] });
+    const newer = geoUciChanges(applied, geo, { PL: { ...countries.PL, v4: ['2.56.64.0/20'] } }, kept);
+    expect(newer.files.map((file) => file.path)).toEqual(['/etc/hopdeck/fw4/geo_p1_v4.2.txt']);
+    // A set of a new name: the kernel's set of the name before keeps the networks before, for a rollback.
+    expect(newer.changes).toEqual([
+      { kind: 'set', section: 'hopdeck_geo_p1_v4', values: { name: 'geo_p1_v4_2' } },
+      { kind: 'set', section: 'hopdeck_geo_p1_in_wan_v4', values: { ipset: '!geo_p1_v4_2' } },
+    ]);
+    expect(unusedGeoSets(previewUci(applied, newer.changes), ['geo_p1_v4_1', 'geo_p1_v4_2', 'geo_p1_v6_1', 'other'])).toEqual(['geo_p1_v4_1']);
+    const none = geoUciChanges(applied, { ...geo, policies: [] }, countries, kept);
+    expect(none.changes.map((change) => change.kind)).toEqual(['delete', 'delete', 'delete', 'delete', 'delete']);
+  });
+});
+
+describe('GeoIP and the history of OpenWrt', () => {
+  it('leaves GeoIP’s sections as they are when an older version is restored', () => {
+    const section = (name: string, type: string, index: number, options: Record<string, string>) => ({ [name]: { '.anonymous': false, '.type': type, '.name': name, '.index': index, ...options } });
+    const old = parseUciGet('firewall', JSON.stringify({ values: { ...section('wan', 'zone', 0, { name: 'wan' }), ...section('ssh', 'rule', 1, { name: 'SSH', target: 'ACCEPT' }) } }));
+    const now = parseUciGet(
+      'firewall',
+      JSON.stringify({
+        values: {
+          ...section('wan', 'zone', 0, { name: 'wan' }),
+          ...section('hopdeck_geo_p1_v4', 'ipset', 1, { name: 'geo_p1_v4', loadfile: '/etc/hopdeck/fw4/geo_p1_v4.3.txt' }),
+          ...section('hopdeck_geo_p1_in_wan_v4', 'rule', 2, { ipset: 'geo_p1_v4', target: 'DROP' }),
+          ...section('ssh', 'rule', 3, { name: 'SSH', target: 'REJECT' }),
+        },
+      }),
+    );
+    expect(uciRestoreChanges(now, old)).toEqual([{ kind: 'set', section: 'ssh', values: { target: 'ACCEPT' } }]);
   });
 });

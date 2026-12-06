@@ -3,6 +3,7 @@
 
 import { MANAGED_COMMENT } from '../firewall/changes.ts';
 import type { DeploymentView } from '../hosts.ts';
+import type { UciPlanView } from '../openwrt/uci.ts';
 import { inRanges, rangeBounds, type CountryRanges, type GeoSource } from './data.ts';
 
 /**
@@ -51,6 +52,8 @@ export interface GeoPolicy {
   ports?: { protocols: ('tcp' | 'udp')[]; ports: string };
   /** Only for what comes in on these interfaces; none for all. */
   interfaces: string[];
+  /** On OpenWrt, the zones it is for, by where packets come from; wan when none is given. */
+  zones?: string[];
   /** Only for these connection states; none for every packet. */
   ctStates: string[];
 }
@@ -98,8 +101,8 @@ export function sameGeoTable(a: GeoIpConfig, b: GeoIpConfig): boolean {
 /** What is wrong where, for the form to say in its language. */
 export interface GeoProblem {
   policy?: string;
-  field: 'id' | 'name' | 'countries' | 'hooks' | 'ports' | 'protocols' | 'interfaces' | 'ctStates' | 'exceptions';
-  code: 'id' | 'required' | 'country' | 'ports' | 'interface' | 'state' | 'address' | 'duplicate';
+  field: 'id' | 'name' | 'countries' | 'hooks' | 'ports' | 'protocols' | 'interfaces' | 'zones' | 'ctStates' | 'exceptions';
+  code: 'id' | 'required' | 'country' | 'ports' | 'interface' | 'zone' | 'state' | 'address' | 'duplicate';
   value?: string;
 }
 
@@ -121,6 +124,8 @@ export function geoProblems(config: GeoIpConfig, known?: ReadonlySet<string>): G
       if (!validPorts(policy.ports.ports)) at('ports', 'ports', policy.ports.ports);
     }
     for (const name of policy.interfaces) if (!/^[^\s"'\\]{1,15}$/.test(name)) at('interfaces', 'interface', name);
+    // A zone's name goes into the names of the policy's UCI sections.
+    for (const zone of policy.zones ?? []) if (!/^[A-Za-z0-9_]{1,20}$/.test(zone)) at('zones', 'zone', zone);
     for (const state of policy.ctStates) if (!(GEOIP_CT_STATES as readonly string[]).includes(state)) at('ctStates', 'state', state);
   }
   for (const exception of config.exceptions) if (rangeBounds(exception) === undefined) problems.push({ field: 'exceptions', code: 'address', value: exception });
@@ -142,8 +147,8 @@ function validPorts(text: string): boolean {
 }
 
 /** Networks no policy may block: loopback, private, link-local, unique local. */
-const LOCAL_V4 = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10'];
-const LOCAL_V6 = ['::1', 'fe80::/10', 'fc00::/7'];
+export const LOCAL_V4 = ['127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '100.64.0.0/10'];
+export const LOCAL_V6 = ['::1', 'fe80::/10', 'fc00::/7'];
 
 /**
  * The table a config makes, as nft lists tables: for each enabled policy a
@@ -236,6 +241,8 @@ function portsInclude(text: string, port: number): boolean {
 /** What planning a host's GeoIP gives: a deployment to review, or the policies saved at once when there is no table to change. */
 export interface GeoPlan {
   deployment?: DeploymentView;
+  /** On OpenWrt: the UCI plan of the policies' sections. */
+  uciPlan?: UciPlanView;
   saved?: true;
   /** hopdeck's own SSH connection comes from an address these policies would drop. */
   lockout?: { address: string; port: number; policies: string[] };
@@ -261,6 +268,7 @@ export function isGeoConfig(value: unknown): value is GeoIpConfig {
       strings(policy['hooks']) &&
       (policy['hooks'] as string[]).every((hook) => hook === 'input' || hook === 'forward') &&
       strings(policy['interfaces']) &&
+      (policy['zones'] === undefined || strings(policy['zones'])) &&
       strings(policy['ctStates']) &&
       (ports === undefined ||
         (typeof ports === 'object' && ports !== null && typeof ports['ports'] === 'string' && strings(ports['protocols']) && (ports['protocols'] as string[]).every((protocol) => protocol === 'tcp' || protocol === 'udp')))

@@ -23,6 +23,14 @@
   host, a script hopdeck installs that fetches the data itself and swaps
   the sets' ranges in one transaction. The tab shows which release the
   table is made from and how the last refresh went, and runs either now.
+- GeoIP on OpenWrt: the same tab, with the policies made into fw4's own
+  sections, so LuCI shows them: an IP set per policy and family and
+  traffic rules that drop, first among the rules, in the zones picked (wan
+  by default). The sets' networks are kept in files on the router and
+  loaded a thousand at a time, so that a large country fits a router of
+  128 MB, by hopdeck before a change and by fw4 after a boot or restart.
+  Applied as any UCI change, with rpcd's rollback bringing the sets before
+  back too; refreshed by hand or by the panel.
 
 ## 0.5.0 (2026-12-05)
 

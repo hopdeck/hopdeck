@@ -247,3 +247,9 @@
 .status-changed {
   color: var(--warn);
 }
+
+.note {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: var(--text-sm);
+}

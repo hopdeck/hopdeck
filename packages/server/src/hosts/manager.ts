@@ -41,11 +41,24 @@ import type {
   TraceView,
   UsedKey,
 } from '@hopdeck/core';
-import { blockingPolicies, GEOIP_TABLE, geoProblems, geoTable, sameGeoTable, type GeoHostState, type GeoTimerStatus } from '@hopdeck/core';
+import {
+  blockingPolicies,
+  GEOIP_SECTION_PREFIX,
+  GEOIP_TABLE,
+  geoProblems,
+  geoSetFileOf,
+  geoTable,
+  geoUciChanges,
+  sameGeoTable,
+  type GeoDataset,
+  type GeoHostState,
+  type GeoTimerStatus,
+} from '@hopdeck/core';
 import { GeoData } from '../geoip/data.ts';
 import { geoTimerStatus, installGeoTimer, readGeoConfig, removeGeoTimer, runGeoTimer, sshClient, writeGeoConfig, type GeoHostTarget } from '../geoip/host.ts';
 import { cpuPercent, liveState, parseUsage, platform, USAGE_COMMAND, type CpuSample, type DhcpHost, type HostUsage, type UciChange, type UciConfig, type UciHistoryDetail, type UciHistoryState, type UciPlanView } from '@hopdeck/core';
 import { HostError } from './errors.ts';
+import { runAsRoot } from './privilege.ts';
 import { Deployments, firewallReadOnly, readTable, type DeployLogEntry, type DeployTarget } from '../firewall/deploy.ts';
 import { UciHistory, type UciHistoryTarget } from '../openwrt/uci-history.ts';
 import { automaticIncludes, configHash, dhcpHosts, readConfig, readInclude, UciPlans, type IncludeFile } from '../openwrt/uci-plans.ts';
@@ -411,12 +424,21 @@ export class HostManager {
         return this.#uci.refresh(id, target);
       case 'apply':
         return this.#uci.apply(id, target);
-      case 'confirm':
-        return this.#uci.confirm(id, target);
+      case 'confirm': {
+        const view = await this.#uci.confirm(id, target);
+        const geo = this.#geoPending.get(id);
+        if (geo !== undefined && view.state === 'confirmed') {
+          this.#geoPending.delete(id);
+          await writeGeoConfig(this.#geoTarget(entry), geo.config);
+        }
+        return view;
+      }
       case 'rollback':
+        this.#geoPending.delete(id);
         return this.#uci.rollback(id, target);
       case 'discard': {
         const view = this.#uci.get(id);
+        this.#geoPending.delete(id);
         await this.#uci.discard(id, target);
         return view;
       }
@@ -473,14 +495,18 @@ export class HostManager {
     const entry = this.#entries.get(id);
     if (entry === undefined) return undefined;
     const config = await readGeoConfig(this.#geoTarget(entry));
-    const table = await readTable(this.#access(entry), 'inet', GEOIP_TABLE);
+    // On OpenWrt, the policies are UCI sections of the firewall's, not a table.
+    const present =
+      this.#platform(entry).firewall === 'uci'
+        ? (await readConfig(this.#target(entry), 'firewall', undefined)).sections.some((section) => section.name.startsWith(GEOIP_SECTION_PREFIX))
+        : (await readTable(this.#access(entry), 'inet', GEOIP_TABLE)) !== undefined;
     const auto = this.#geoAuto.get(id);
     const timerError = this.#geoTimerErrors.get(id);
     let timer: GeoTimerStatus | undefined;
-    if (config.refresh === 'host' && entry.kind !== 'sandbox') timer = await geoTimerStatus(this.#geoTimerTarget(entry)).catch(() => undefined);
+    if (config.refresh === 'host' && entry.kind !== 'sandbox' && this.#platform(entry).firewall === 'nft') timer = await geoTimerStatus(this.#geoTimerTarget(entry)).catch(() => undefined);
     return {
       config,
-      tablePresent: table !== undefined,
+      tablePresent: present,
       ...(auto !== undefined && { auto }),
       ...(timer !== undefined && { timer }),
       ...(timerError !== undefined && { timerError }),
@@ -491,6 +517,7 @@ export class HostManager {
   async runGeoTimer(id: string): Promise<GeoHostState | undefined> {
     const entry = this.#entries.get(id);
     if (entry === undefined) return undefined;
+    if (this.#platform(entry).firewall === 'uci') throw new HostError('invalid-definition', 'OpenWrt has no GeoIP timer of hopdeck’s');
     await runGeoTimer(this.#geoTimerTarget(entry));
     return this.geoState(id);
   }
@@ -513,7 +540,7 @@ export class HostManager {
    * nothing is applied, and the tab says why.
    */
   async #autoRefreshGeo(entry: Entry, now = false): Promise<void> {
-    if (entry.status.state !== 'connected' || this.#platform(entry).firewall !== 'nft') return;
+    if (entry.status.state !== 'connected') return;
     const record = (result: 'ok' | 'error' | 'skipped', detail: string, version?: string): void => {
       this.#geoAuto.set(entry.id, { at: new Date().toISOString(), result, detail, ...(version !== undefined && { version }) });
     };
@@ -525,12 +552,29 @@ export class HostManager {
         if (now) record('ok', 'the table is made from the latest release', dataset.version);
         return;
       }
-      if (this.#deployments.busy(entry.id)) return record('skipped', 'another change is under way on the host; next time', dataset.version);
-      const definition = geoTable(config, dataset.countries)!;
+      if (this.#deployments.busy(entry.id) || this.#uci.busy(entry.id)) return record('skipped', 'another change is under way on the host; next time', dataset.version);
       const client = entry.kind === 'ssh' ? await sshClient(entry.executor) : undefined;
       if (client !== undefined && blockingPolicies(config, dataset.countries, client.address, client.port).length > 0) {
         return record('error', `the new release would drop hopdeck's own connection from ${client.address}; review it in the tab`, dataset.version);
       }
+      const next = { ...config, applied: { source: config.source, version: dataset.version, at: new Date().toISOString() } };
+      if (this.#platform(entry).firewall === 'uci') {
+        const planned = await this.#planGeoUci(entry, next, dataset);
+        if (planned === 'saved') return record('ok', `release ${dataset.version} has the same networks`, dataset.version);
+        if (planned.state !== 'planned') {
+          await this.uciPlan(planned.id, 'discard').catch(() => undefined);
+          return record('error', `not applied: ${planned.validation.message}`, dataset.version);
+        }
+        const applied = await this.uciPlan(planned.id, 'apply');
+        if (applied?.state !== 'awaiting-confirmation') {
+          this.#geoPending.delete(planned.id);
+          return record('error', `applying failed: ${applied?.outcome?.detail ?? applied?.state ?? 'unknown'}`, dataset.version);
+        }
+        const kept = await this.uciPlan(planned.id, 'confirm');
+        if (kept?.state !== 'confirmed') return record('error', `not kept: ${kept?.outcome?.detail ?? kept?.state ?? 'unknown'}`, dataset.version);
+        return record('ok', `applied release ${dataset.version}`, dataset.version);
+      }
+      const definition = geoTable(config, dataset.countries)!;
       const planned = await this.prepareDeployment(entry.id, [{ kind: 'replace', family: 'inet', table: GEOIP_TABLE, definition }]);
       if (planned === undefined) return;
       const persist = planned.persist;
@@ -547,7 +591,7 @@ export class HostManager {
         if (planned.state === 'planned') await this.deployment(planned.id, 'discard');
         return record('error', `not applied, as it needs a person: ${blocked}`, dataset.version);
       }
-      this.#geoPending.set(planned.id, { hostId: entry.id, config: { ...config, applied: { source: config.source, version: dataset.version, at: new Date().toISOString() } } });
+      this.#geoPending.set(planned.id, { hostId: entry.id, config: next });
       const applied = await this.deployment(planned.id, 'apply');
       if (applied?.state !== 'awaiting-confirmation') {
         this.#geoPending.delete(planned.id);
@@ -597,6 +641,17 @@ export class HostManager {
     const dataset = await this.#geoData.dataset(config.source);
     const problems = geoProblems(config, new Set(Object.keys(dataset.countries)));
     if (problems.length > 0) throw new HostError('invalid-definition', `GeoIP policies with problems: ${JSON.stringify(problems)}`);
+    const client = entry.kind === 'ssh' ? await sshClient(entry.executor) : undefined;
+    const cut = client === undefined ? [] : blockingPolicies(config, dataset.countries, client.address, client.port);
+    const lockout = client === undefined || cut.length === 0 ? undefined : { ...client, policies: cut.map((policy) => policy.name || policy.id) };
+    if (this.#platform(entry).firewall === 'uci') {
+      const enabled = config.policies.some((policy) => policy.enabled);
+      const { applied: _, ...unapplied } = config;
+      const next: GeoIpConfig = enabled ? { ...unapplied, applied: { source: config.source, version: dataset.version, at: new Date().toISOString() } } : unapplied;
+      const planned = await this.#planGeoUci(entry, next, dataset);
+      if (planned === 'saved') return { saved: true, ...(lockout !== undefined && { lockout }) };
+      return { uciPlan: planned, ...(lockout !== undefined && { lockout }) };
+    }
     const definition = geoTable(config, dataset.countries);
     const present = (await readTable(this.#access(entry), 'inet', GEOIP_TABLE)) !== undefined;
     const saved = await readGeoConfig(this.#geoTarget(entry));
@@ -607,9 +662,6 @@ export class HostManager {
       await this.#syncGeoTimer(entry, next);
       return { saved: true };
     }
-    const client = entry.kind === 'ssh' ? await sshClient(entry.executor) : undefined;
-    const cut = client === undefined ? [] : blockingPolicies(config, dataset.countries, client.address, client.port);
-    const lockout = client === undefined || cut.length === 0 ? undefined : { ...client, policies: cut.map((policy) => policy.name || policy.id) };
     if (definition === undefined && !present) {
       await writeGeoConfig(this.#geoTarget(entry), config);
       await this.#syncGeoTimer(entry, config);
@@ -621,6 +673,32 @@ export class HostManager {
     const applied = definition === undefined ? {} : { applied: { source: config.source, version: dataset.version, at: new Date().toISOString() } };
     if (deployment.state === 'planned') this.#geoPending.set(deployment.id, { hostId: id, config: { ...config, ...applied } });
     return { deployment, ...(lockout !== undefined && { lockout }) };
+  }
+
+  /**
+   * GeoIP on OpenWrt: the UCI changes the policies make, staged as any change
+   * of the firewall's, the sets' files with them; the policies are saved once
+   * it is kept. When the configuration has them already, they are saved at once.
+   */
+  async #planGeoUci(entry: Entry, config: GeoIpConfig, dataset: GeoDataset): Promise<UciPlanView | 'saved'> {
+    if (config.refresh === 'host') throw new HostError('invalid-definition', 'OpenWrt has no GeoIP timer of hopdeck’s; let the panel refresh it, or refresh it by hand');
+    const target = this.#target(entry);
+    const { config: firewall, hash } = (await this.uciConfig(entry.id, 'firewall'))!;
+    const files = new Map<string, string>();
+    for (const section of firewall.sections) {
+      const path = section.type === 'ipset' && section.name.startsWith(GEOIP_SECTION_PREFIX) ? geoSetFileOf(section.options['name']) : undefined;
+      if (path === undefined) continue;
+      const read = await runAsRoot(target.access, ['cat', path]);
+      if (read.exitCode === 0) files.set(path, read.stdout);
+    }
+    const { changes, files: written } = geoUciChanges(firewall, config, dataset.countries, files);
+    if (changes.length === 0) {
+      await writeGeoConfig(this.#geoTarget(entry), config);
+      return 'saved';
+    }
+    const plan = await this.#uci.prepare(target, 'firewall', changes, { base: hash, files: written });
+    if (plan.state === 'planned') this.#geoPending.set(plan.id, { hostId: entry.id, config });
+    return plan;
   }
 
   #geoTarget(entry: Entry): GeoHostTarget {

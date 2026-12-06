@@ -16,6 +16,8 @@ interface GeoPolicyDialogProps {
   opening: number;
   /** Ranges each country has in the chosen data, IPv4 and IPv6; undefined while there is no data. */
   countries: Record<string, { v4: number; v6: number }> | undefined;
+  /** On OpenWrt, the firewall's zones to pick from, in place of interfaces and connection states. */
+  zones?: string[] | undefined;
   onSave(policy: GeoPolicy): void;
   onClose(): void;
 }
@@ -34,7 +36,7 @@ export function countryName(locale: string, cc: string): string {
 }
 
 /** A GeoIP policy: which countries, blocked or the only ones let in, for which traffic. */
-export function GeoPolicyDialog({ policy, isNew, opening, countries, onSave, onClose }: GeoPolicyDialogProps) {
+export function GeoPolicyDialog({ policy, isNew, opening, countries, zones, onSave, onClose }: GeoPolicyDialogProps) {
   const { t, locale } = useI18n();
   const [form, setForm] = useState<GeoPolicy>(policy);
   const [ports, setPorts] = useState(policy.ports?.ports ?? '');
@@ -168,6 +170,22 @@ export function GeoPolicyDialog({ policy, isNew, opening, countries, onSave, onC
           </Field>
         </>
       )}
+      {zones !== undefined ? (
+        <>
+          <Field label={t('geoip.policy.zones')} group error={errorOf('zones')}>
+            <span className={editor.checks}>
+              {[...new Set([...zones, ...(form.zones ?? [])])].map((zone) => (
+                <label key={zone} className={editor.check}>
+                  <input type="checkbox" checked={(form.zones ?? []).includes(zone)} onChange={() => edit('zones', { zones: toggle(form.zones ?? [], zone) })} />
+                  <span className="mono">{zone}</span>
+                </label>
+              ))}
+            </span>
+          </Field>
+          <p className={editor.note}>{t((form.zones ?? []).length === 0 ? 'geoip.policy.zonesNone' : 'geoip.policy.zonesHint')}</p>
+        </>
+      ) : (
+      <>
       <Field label={t('geoip.policy.interfaces')} error={errorOf('interfaces')}>
         <input className="input mono" value={interfaces} placeholder={t('geoip.policy.anyInterface')} aria-invalid={invalid('interfaces')}
           onChange={(event) => {
@@ -186,6 +204,8 @@ export function GeoPolicyDialog({ policy, isNew, opening, countries, onSave, onC
         </span>
       </Field>
       <p className={editor.note}>{t(form.ctStates.length === 0 ? 'geoip.policy.statesAll' : 'geoip.policy.statesHint')}</p>
+      </>
+      )}
     </FormDialog>
   );
 }

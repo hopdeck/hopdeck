@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mateusz T (Tenir)
 
 import type { HistoryAuthor } from '../firewall/history.ts';
+import { GEOIP_SECTION_PREFIX } from '../geoip/openwrt.ts';
 import { previewUci } from './uci-edit.ts';
 import type { StagedChange, UciChange, UciConfig, UciSection } from './uci.ts';
 
@@ -11,8 +12,17 @@ import type { StagedChange, UciChange, UciConfig, UciSection } from './uci.ts';
  * Sections pair up by their own name, then by type and name option, then by
  * type in their order; options that differ are set or removed, sections left
  * over are removed or added, and the order follows the target's.
+ *
+ * GeoIP's sections stay as they are now: its tab makes them from the
+ * policies kept on the host, and the history keeps no files of their sets.
  */
-export function uciRestoreChanges(current: UciConfig, target: UciConfig): UciChange[] {
+export function uciRestoreChanges(current: UciConfig, wanted: UciConfig): UciChange[] {
+  const geo = (section: UciSection) => section.name.startsWith(GEOIP_SECTION_PREFIX);
+  const others = wanted.sections.filter((section) => !geo(section));
+  const firstRule = others.findIndex((section) => section.type === 'rule');
+  const at = firstRule === -1 ? others.length : firstRule;
+  const ours = current.sections.filter(geo);
+  const target: UciConfig = { ...wanted, sections: [...others.slice(0, at), ...ours.filter((s) => s.type !== 'rule'), ...ours.filter((s) => s.type === 'rule'), ...others.slice(at)] };
   const pairs = new Map<UciSection, UciSection>();
   const free = new Set(current.sections);
   const take = (wanted: UciSection, test: (candidate: UciSection) => boolean) => {

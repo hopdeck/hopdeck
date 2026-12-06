@@ -79,7 +79,7 @@ export function IncludesPanel({ hostId, state, model }: IncludesPanelProps) {
             {firewall.includes.map((include) => {
               const nftables = include.type === 'nftables';
               return (
-                <tr key={include.section.name} className={`${include.enabled && nftables ? '' : styles.off} ${touched.has(include.section.name) ? styles.changed : ''}`}>
+                <tr key={include.section.name} className={`${include.enabled ? '' : styles.off} ${touched.has(include.section.name) ? styles.changed : ''}`}>
                   <td className={`${styles.name} ${styles.nowrap}`}>
                     {include.section.anonymous ? <span className={styles.muted}>{include.section.name}</span> : include.section.name}
                     {!include.managed && <span className={`${styles.badge} ${styles.inlineBadge}`}>{t(nftables ? 'uci.includes.notOurs' : 'uci.includes.script')}</span>}

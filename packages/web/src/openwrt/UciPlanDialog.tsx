@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { diffLines, hasChanges, type UciChange, type UciPlanView } from '@hopdeck/core';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { hasChanges, reviewDiff, type UciChange, type UciPlanView } from '@hopdeck/core';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api.ts';
 import { Callout } from '../components/Callout.tsx';
 import { ErrorCallout, toErrorInfo, type ErrorInfo } from '../components/ErrorCallout.tsx';
@@ -30,6 +30,10 @@ interface UciPlanDialogProps {
   files?: { path: string; content: string }[] | undefined;
   /** The history version the changes put back. */
   restoredFrom?: number | undefined;
+  /** A plan the server made already, e.g. GeoIP's; opens the dialog instead of `changes`. */
+  prepared?: UciPlanView | undefined;
+  /** Shown above the change, e.g. that it would cut hopdeck's own connection. */
+  warning?: ReactNode;
   onClose(result: UciPlanResult): void;
 }
 
@@ -38,7 +42,7 @@ interface UciPlanDialogProps {
  * firewall's UCI configuration, as LuCI's "Save & Apply" does, with what
  * rpcd will write listed by section, and what fw4 made of it.
  */
-export function UciPlanDialog({ hostId, hostName, changes, base, files = [], restoredFrom, onClose }: UciPlanDialogProps) {
+export function UciPlanDialog({ hostId, hostName, changes, base, files = [], restoredFrom, prepared, warning, onClose }: UciPlanDialogProps) {
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   const [view, setView] = useState<UciPlanView>();
@@ -46,7 +50,7 @@ export function UciPlanDialog({ hostId, hostName, changes, base, files = [], res
   const [error, setError] = useState<ErrorInfo>();
   const [now, setNow] = useState(Date.now());
 
-  const open = changes !== undefined;
+  const open = changes !== undefined || prepared !== undefined;
   const awaiting = view?.state === 'awaiting-confirmation';
   const finished = view !== undefined && ['confirmed', 'rolled-back', 'failed', 'invalid'].includes(view.state);
 
@@ -69,7 +73,8 @@ export function UciPlanDialog({ hostId, hostName, changes, base, files = [], res
       setView(undefined);
       setError(undefined);
       element.showModal();
-      void run(() =>
+      if (prepared !== undefined) setView(prepared);
+      else void run(() =>
         api.post(`/hosts/${encodeURIComponent(hostId)}/uci/firewall/plans`, {
           changes,
           ...(base !== undefined && { base }),
@@ -107,7 +112,7 @@ export function UciPlanDialog({ hostId, hostName, changes, base, files = [], res
 
   const act = (action: 'apply' | 'confirm' | 'rollback') => run(() => api.post(`/uci-plans/${view!.id}/${action}`));
   const groups = useMemo(() => groupStaged(view?.staged ?? []), [view?.staged]);
-  const nft = useMemo(() => (view?.ruleset === undefined ? undefined : diffLines(view.ruleset.before, view.ruleset.after)), [view?.ruleset]);
+  const nft = useMemo(() => (view?.ruleset === undefined ? undefined : reviewDiff(view.ruleset.before, view.ruleset.after)), [view?.ruleset]);
 
   return (
     <dialog
@@ -128,6 +133,7 @@ export function UciPlanDialog({ hostId, hostName, changes, base, files = [], res
           <span className={deploy.host}>{hostName} · /etc/config/firewall</span>
         </header>
         {restoredFrom !== undefined && <p className={deploy.restoring}>{t('deploy.restoring', { version: restoredFrom })}</p>}
+        {warning}
 
         {view === undefined && busy && (
           <p className={deploy.progress} role="status">

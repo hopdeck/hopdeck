@@ -498,15 +498,28 @@ export function HostView({ host, connecting, onConnect, onRemove, onUnlock, onUp
                     />
                   ),
               },
+              {
+                id: 'geoip',
+                group: t('tabs.group.firewall'),
+                label: t('tabs.geoip'),
+                content: (
+                  <GeoIpPanel
+                    hostId={host.id}
+                    hostName={host.name}
+                    zones={uci ? (uciFirewall.firewall?.zones.map((zone) => zone.name) ?? []) : undefined}
+                    onChanged={() => {
+                      ruleset.reload();
+                      if (!uci) return;
+                      // GeoIP's rules go first, which renames the anonymous sections other changes waiting here point to.
+                      if (uciFirewall.pending.length > 0) setUciStale(true);
+                      else uciFirewall.reload({ discard: true });
+                    }}
+                  />
+                ),
+              },
               ...(uci
                 ? []
                 : [
-                  {
-                    id: 'geoip',
-                    group: t('tabs.group.firewall'),
-                    label: t('tabs.geoip'),
-                    content: <GeoIpPanel hostId={host.id} hostName={host.name} onChanged={() => ruleset.reload()} />,
-                  },
                   {
                     id: 'history',
                     group: t('tabs.group.firewall'),
