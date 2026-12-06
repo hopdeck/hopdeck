@@ -64,6 +64,23 @@ describe.skipIf(testHost?.platform !== 'openwrt')('UCI plans on the OpenWrt test
     expect(await sh('ls /var/run/rpcd/ | grep -c uci- || true')).toBe('0');
   });
 
+  it('has OpenWrt keep its directory over a firmware upgrade, named once in sysupgrade.conf', async () => {
+    const original = await target.executor.exec(['cat', '/etc/sysupgrade.conf']);
+    try {
+      // A file whose last line has no newline: the line goes on one of its own.
+      await target.executor.exec(['sh', '-c', 'printf "# mine\n/etc/mine.conf" > /etc/sysupgrade.conf']);
+      for (const name of ['hd-test-keep-1', 'hd-test-keep-2']) await plans.discard((await prepare(target, 'firewall', [rule(name)])).id, target);
+      const conf = await sh('cat /etc/sysupgrade.conf');
+      expect(conf.split('\n').filter((line) => !line.startsWith('#'))).toEqual(['/etc/mine.conf', '/etc/hopdeck/']);
+      await sh('mkdir -p /etc/hopdeck/fw4 && touch /etc/hopdeck/fw4/hd-keep-probe.nft');
+      // What a sysupgrade, and a backup in LuCI, would take along.
+      expect(await sh('sysupgrade -l')).toContain('/etc/hopdeck/fw4/hd-keep-probe.nft');
+    } finally {
+      await sh('rm -f /etc/hopdeck/fw4/hd-keep-probe.nft');
+      await target.executor.exec(['sh', '-c', 'cat > /etc/sysupgrade.conf'], { stdin: original.stdout });
+    }
+  });
+
   it('applies, sees fw4 take the change, keeps it when confirmed, and removes it the same way', async () => {
     const plan = await prepare(target, 'firewall', [rule('hd-test-kept')]);
     const applied = await plans.apply(plan.id, target);

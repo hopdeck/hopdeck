@@ -29,6 +29,7 @@ import { randomUUID } from 'node:crypto';
 import type { DeployLogEntry, DeployTarget } from '../firewall/deploy.ts';
 import { HostError } from '../hosts/errors.ts';
 import { runAsRoot } from '../hosts/privilege.ts';
+import { keepOverUpgrade } from './sysupgrade.ts';
 
 /** How long a plan may wait before it is applied, and so how long its rpcd session lives without use. */
 const PLAN_LIFETIME_S = 15 * 60;
@@ -136,6 +137,8 @@ export class UciPlans {
         throw new HostError('invalid-definition', `${file.path} is too large, or not text`);
       }
     }
+    // What the firewall points to in /etc/hopdeck is kept over a firmware upgrade; a change does not wait on it, but says so.
+    const kept = config === 'firewall' ? await keepOverUpgrade(target.access).then(() => undefined, (error: unknown) => (error instanceof HostError ? error.detail : String(error))) : undefined;
     // The files go first: the changes point to them, and fw4 reads them when the changes are applied.
     let written: string[];
     try {
@@ -174,6 +177,7 @@ export class UciPlans {
       pendingElsewhere: { cli: false, sessions: 0 },
       safety: { seconds: this.#seconds, freshConnectionCheck: target.freshExecutor !== undefined },
       ...(options.restoredFrom !== undefined && { restoredFrom: options.restoredFrom }),
+      ...(kept !== undefined && { warnings: kept }),
     };
     try {
       // Sections the panel added go by their ref until rpcd names them.
@@ -251,7 +255,7 @@ export class UciPlans {
     // rpcd has procd reload the firewall a second later; reloading now gives the change a moment it takes effect.
     const reload = await runAsRoot(target.access, [FW4, 'reload']);
     const said = `${reload.stdout}${reload.stderr}`.trim();
-    if (said !== '') view.warnings = said;
+    if (said !== '') view.warnings = [view.warnings, said].filter((part) => part !== undefined).join('\n');
     // fw4 reload exits with 0 even when nft refused the ruleset (and kept the one before); fw4 check says so.
     const check = await runAsRoot(target.access, [FW4, 'check']);
     if (reload.exitCode !== 0 || check.exitCode !== 0) {

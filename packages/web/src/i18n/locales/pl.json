@@ -1059,7 +1059,7 @@
   "uci.plan.invalid": "rpcd nie przyjął zmian",
   "uci.plan.safety.rpcd": "rpcd przywraca konfigurację po {{seconds}} s, jeśli nie zatrzymasz zmiany, tak jak przy zastosowaniu w LuCI, nawet gdy hopdeck straci połączenie.",
   "uci.plan.safety.reload": "hopdeck od razu przeładowuje firewall i sprawdza go przez fw4 check; jeśli fw4 nie może go wczytać, zmiana zostaje wycofana.",
-  "uci.plan.warnings": "fw4 zgłosił",
+  "uci.plan.warnings": "Komunikaty z routera",
   "uci.plan.nft": "co fw4 z tego zrobił",
   "uci.plan.nftSame": "Reguły utworzone przez fw4 są takie same.",
   "uci.plan.confirmed": "Zatrzymano: konfiguracja routera ma te zmiany i LuCI je pokazuje.",

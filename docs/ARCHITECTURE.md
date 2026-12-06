@@ -989,6 +989,16 @@ What hopdeck changes there is UCI's own, and LuCI shows it.
   hopdeck's own. Includes of others, and the files fw4 includes without a
   section (`/etc/nftables.d`, `/usr/share/nftables.d`), are shown, read
   through an API that reads no other file.
+- **Firmware upgrades** (2026-12-07): a sysupgrade keeps `/etc/config` and
+  what `/etc/sysupgrade.conf` and the packages' lists name, so the
+  firewall's configuration would come back pointing to files of hopdeck's
+  that did not. Each firewall plan has `/etc/hopdeck/` named in
+  `/etc/sysupgrade.conf` (once, with a comment, on a line of its own),
+  which keeps the include files, GeoIP's files and loader, its policies and
+  the history; a backup in LuCI takes the same list. LuCI shows and edits
+  the file (Backup / Flash Firmware, Configuration). A plan does not wait on
+  it: if the line cannot be written, the plan says why among its warnings.
+  Checked with `sysupgrade -l` in the OpenWrt container.
 - On the test router of `dev/vm-host/router.sh` (WAN on the admin's network,
   LAN on an isolated bridge with a Debian client), a port forward made
   through a plan is fetched through from the WAN side and, by NAT loopback,

@@ -32,6 +32,16 @@
   Applied as any UCI change, with rpcd's rollback bringing the sets before
   back too; refreshed by hand or by the panel.
 
+### Fixed
+
+- OpenWrt: hopdeck's files on the router (nftables includes, GeoIP, the
+  history) survive a firmware upgrade: a change of the firewall names
+  `/etc/hopdeck/` in `/etc/sysupgrade.conf`, as LuCI's Backup / Flash
+  Firmware page shows. Before, the configuration came back pointing to
+  files the upgrade had not kept.
+- OpenWrt: the nftables files tab no longer says fw4 runs no script
+  includes; it runs them after each start and reload.
+
 ## 0.5.0 (2026-12-05)
 
 ### Added

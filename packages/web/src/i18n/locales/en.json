@@ -997,7 +997,7 @@
   "uci.plan.invalid": "rpcd refused the changes",
   "uci.plan.safety.rpcd": "rpcd puts the configuration back after {{seconds}} s unless you keep the change, as with LuCI's apply, even if hopdeck loses its connection.",
   "uci.plan.safety.reload": "hopdeck reloads the firewall at once and checks it with fw4 check; if fw4 cannot load it, the change is rolled back.",
-  "uci.plan.warnings": "fw4 said",
+  "uci.plan.warnings": "Messages from the router",
   "uci.plan.nft": "what fw4 made of it",
   "uci.plan.nftSame": "The rules fw4 made are the same.",
   "uci.plan.confirmed": "Kept: the router's configuration has the changes, and LuCI shows them.",
