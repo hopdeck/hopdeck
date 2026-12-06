@@ -12,15 +12,17 @@ import { hostTarget, testHost } from '../testing/test-host.ts';
 const MAIN_CONFIG: Record<string, string> = { debian: '/etc/nftables.conf', alma: '/etc/sysconfig/nftables.conf', alpine: '/etc/nftables.nft' };
 
 /**
- * A made-up country of 4,000 IPv4 networks and 400 IPv6 ones. Real ones run
- * to tens of thousands, which root on a host loads; an unprivileged container,
- * as the test hosts are, cannot enlarge nft's netlink buffer, and refuses a
- * transaction past about 5,000 ranges ("Message too long").
+ * A made-up country of 20,000 IPv4 networks and 2,000 IPv6 ones on a VM, as
+ * large countries are, which root there loads. An unprivileged container, as
+ * the other test hosts are, cannot enlarge nft's netlink buffer and refuses a
+ * transaction past about 5,000 ranges ("Message too long"): 4,000 and 400 there.
  */
+const SIZE = testHost?.vmid === undefined ? 4_000 : 20_000;
+
 function bigCountry(): CountryRanges {
   // Every other network, so that nft's auto-merge has nothing to join.
-  const v4 = Array.from({ length: 4_000 }, (_, index) => `${1 + Math.floor((index * 2) / 65536)}.${Math.floor((index * 2) / 256) % 256}.${(index * 2) % 256}.0/24`);
-  const v6 = Array.from({ length: 400 }, (_, index) => `2001:db8:${(index * 2).toString(16)}::/48`);
+  const v4 = Array.from({ length: SIZE }, (_, index) => `${1 + Math.floor((index * 2) / 65536)}.${Math.floor((index * 2) / 256) % 256}.${(index * 2) % 256}.0/24`);
+  const v6 = Array.from({ length: SIZE / 10 }, (_, index) => `2001:db8:${(index * 2).toString(16)}::/48`);
   return { v4, v6 };
 }
 
@@ -73,7 +75,7 @@ describe.skipIf(testHost?.platform !== 'linux')('GeoIP on the test host', { time
     const definition = geoTable(config, countries)!;
     const { planned, kept } = await keep([{ kind: 'replace', family: 'inet', table: 'hopdeck_geoip', definition }]);
     // The review counts the ranges rather than listing them.
-    expect(planned.tables[0]!.diff.some((line) => line.text.includes('… 4000 elements …'))).toBe(true);
+    expect(planned.tables[0]!.diff.some((line) => line.text.includes(`… ${SIZE} elements …`))).toBe(true);
     expect(planned.persist?.tables[0]).toMatchObject({ how: 'new-file', file, ...(directory ? {} : { include: { file: main } }) });
     expect(kept.persisted).toMatchObject({ written: directory ? [file] : [file, main] });
     if (!directory) expect(await sh('cat "$1"', main)).toContain(`include "${file}"`);
@@ -83,7 +85,26 @@ describe.skipIf(testHost?.platform !== 'linux')('GeoIP on the test host', { time
     expect(live).toContain('type filter hook input priority filter - 10; policy accept;');
     expect(live).toContain('tcp dport 2222 ip saddr != @p2_v4 counter packets 0 bytes 0 drop comment "SSH from XB"');
     const count = await sh("nft -j list set inet hopdeck_geoip p1_v4 | grep -o '\"prefix\"' | wc -l");
-    expect(Number(count)).toBe(4_000);
+    expect(Number(count)).toBe(SIZE);
+  });
+
+  // A VM only: a container has no boot of its own.
+  it.skipIf(testHost?.vmid === undefined)('is there again after a real reboot, loaded by the configuration at boot', async () => {
+    await root.executor.exec(['sh', '-c', '(sleep 1; reboot) >/dev/null 2>&1 &']);
+    await new Promise((resolve) => setTimeout(resolve, 15_000));
+    let back: Awaited<ReturnType<typeof hostTarget>> | undefined;
+    for (let attempt = 0; attempt < 30 && back === undefined; attempt += 1) {
+      back = await hostTarget('root', await mkdtemp(`${tmpdir()}/hopdeck-geoip-`)).then(
+        async (target) => ((await target.executor.exec(['true'])).exitCode === 0 ? target : undefined),
+        () => undefined,
+      );
+      if (back === undefined) await new Promise((resolve) => setTimeout(resolve, 5_000));
+    }
+    expect(back).toBeDefined();
+    root = { kind: 'ssh', executor: back!.executor, access: back!.access, facts: back!.facts, deploy: back! };
+    expect(Number(await sh('cut -d. -f1 /proc/uptime'))).toBeLessThan(300);
+    const count = await sh("nft -j list set inet hopdeck_geoip p1_v4 | grep -o '\"prefix\"' | wc -l");
+    expect(Number(count)).toBe(SIZE);
   });
 
   it('takes the table out with its file and the include, when no policy is left', async () => {

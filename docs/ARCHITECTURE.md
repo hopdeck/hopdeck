@@ -712,9 +712,10 @@ The npm supply chain is a real risk for a tool with this access.
     rule, port forward or NAT rule with `log 1` matches as "NAME: " (fw4's
     name for the section), or with the prefix its `log` gives. The line then
     names the zone and policy, or the section, and opens its tab; the forms
-    of rules, port forwards and NAT rules have the `log` flag. Not yet seen
-    on a router's own kernel log: the container logs nothing, so the tab was
-    tried with lines in the kernel's format written to logread.
+    of rules, port forwards and NAT rules have the `log` flag. Tested on the
+    test router's own kernel log (a connection to a closed WAN port, logged
+    as `reject wan in: ` and read back from logread), and a NAT rule counted
+    for the client behind it.
   - The same packet again within a second (same prefix, interfaces,
     protocol, addresses, destination port, ICMP type, TCP flags; the source
     port may differ) is one line with its count.
