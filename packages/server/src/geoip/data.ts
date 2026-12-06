@@ -58,6 +58,21 @@ export class GeoData {
     return (await this.#cached(source)) ?? this.refresh(source);
   }
 
+  /**
+   * The data of a source, fetched again when it is older than `maxAgeMs`;
+   * if that fails, what was kept serves, while there is any.
+   */
+  async fresh(source: GeoSource, maxAgeMs: number): Promise<GeoDataset> {
+    const cached = await this.#cached(source);
+    if (cached !== undefined && this.#now().getTime() - Date.parse(cached.fetchedAt) < maxAgeMs) return cached;
+    try {
+      return await this.refresh(source);
+    } catch (error) {
+      if (cached !== undefined) return cached;
+      throw error;
+    }
+  }
+
   /** Fetches a source again; what was kept stays if that fails. */
   refresh(source: GeoSource): Promise<GeoDataset> {
     const running = this.#fetching.get(source);

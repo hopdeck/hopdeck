@@ -98,3 +98,9 @@
   color: var(--text-subtle);
   font-size: var(--text-xs);
 }
+
+.status {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+}

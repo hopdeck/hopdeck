@@ -850,8 +850,27 @@ hopdeck turns into a table of its own.
   in an unprivileged container (LXC, the test containers) it cannot, and
   refuses ("Message too long"; about 5,000 ranges fit). nft's message says
   to raise `wmem_max` on the host, and hopdeck shows it.
-- Not yet: refreshing the data on its own (by the panel, or by a timer on
-  the host), OpenWrt (`config ipset` with `loadfile`), and countries as a
+- **Refreshing** (the policies' `refresh`): by hand; by the panel, which
+  every hour, while it runs, fetches a source older than 20 hours and, for
+  hosts whose table was made from an older release (`applied` in the
+  policies), applies the new table as any change, watchdog, new connection
+  and all, and keeps it without asking; it applies nothing that needs a
+  person (a policy that would drop its own SSH connection, a file that is
+  not the live table, another change under way) and says why in the tab. Or
+  by a timer on the host: hopdeck installs a POSIX sh and awk script
+  (`/usr/local/sbin/hopdeck-geoip-update`, settings in
+  `/etc/hopdeck/geoip/update.conf`) with a daily systemd timer, or Alpine's
+  `/etc/periodic/daily`. It fetches the data itself (curl or wget; the
+  registries' files against their .md5), puts the ranges into the sets with
+  `flush set` and `add element` in one transaction, writes the table's file
+  as `nft -s list table` prints it and puts it back if `nft -c` then
+  refuses the configuration, and leaves its status in
+  `/var/lib/hopdeck/geoip/status`, which the tab shows; "Run now" starts it
+  in the background (a command may take 30 s, the registries a minute). It
+  checks no SSH address: the timer is for hosts that fetch on their own.
+  Tested with dash and mawk, busybox, and on the test VMs with the real
+  data.
+- Not yet: OpenWrt (`config ipset` with `loadfile`), and countries as a
   match in the rule editor.
 
 ## OpenWrt through UCI

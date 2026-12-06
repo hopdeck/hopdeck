@@ -16,6 +16,13 @@
   the policies are kept on the host. The table has a file of its own, which
   the configuration includes. The review warns when a policy would drop
   hopdeck's own SSH connection.
+- GeoIP refreshes itself, as chosen per host: by the panel, which every
+  hour applies a newer release as any change, with the rollback, and keeps
+  it, leaving what needs a person (a policy that would cut its own
+  connection, a file that differs) to the tab; or by a daily timer on the
+  host, a script hopdeck installs that fetches the data itself and swaps
+  the sets' ranges in one transaction. The tab shows which release the
+  table is made from and how the last refresh went, and runs either now.
 
 ## 0.5.0 (2026-12-05)
 

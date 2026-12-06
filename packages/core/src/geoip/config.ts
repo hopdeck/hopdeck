@@ -24,7 +24,18 @@ export interface GeoIpConfig {
   policies: GeoPolicy[];
   /** Addresses and networks no policy blocks, such as an office's. Loopback and private networks never are. */
   exceptions: string[];
+  /**
+   * How the table follows new releases of the data: manual, by review in the
+   * tab; panel, by the panel while it runs; host, by a timer on the host,
+   * which fetches the data itself.
+   */
+  refresh: GeoRefresh;
+  /** The release the host's table was made from, and when; written by hopdeck when it applies one. */
+  applied?: { source: GeoSource; version: string; at: string };
 }
+
+export type GeoRefresh = 'manual' | 'panel' | 'host';
+export const GEO_REFRESH: readonly GeoRefresh[] = ['manual', 'panel', 'host'];
 
 export interface GeoPolicy {
   /** Names its sets: 1 to 8 small letters or digits. */
@@ -45,7 +56,7 @@ export interface GeoPolicy {
 }
 
 export function emptyGeoConfig(): GeoIpConfig {
-  return { version: 1, source: 'rir', policies: [], exceptions: [] };
+  return { version: 1, source: 'rir', policies: [], exceptions: [], refresh: 'manual' };
 }
 
 /** A new policy: block new connections from no country yet, to the host and through it. */
@@ -65,10 +76,23 @@ export function parseGeoConfig(text: string | undefined): GeoIpConfig {
   try {
     const data = JSON.parse(text ?? '') as Partial<GeoIpConfig>;
     if (data.version !== 1 || !Array.isArray(data.policies)) return emptyGeoConfig();
-    return { version: 1, source: data.source === 'dbip' ? 'dbip' : 'rir', policies: data.policies, exceptions: Array.isArray(data.exceptions) ? data.exceptions : [] };
+    return {
+      version: 1,
+      source: data.source === 'dbip' ? 'dbip' : 'rir',
+      policies: data.policies,
+      exceptions: Array.isArray(data.exceptions) ? data.exceptions : [],
+      refresh: GEO_REFRESH.includes(data.refresh as GeoRefresh) ? data.refresh! : 'manual',
+      ...(data.applied !== undefined && typeof data.applied.version === 'string' && { applied: data.applied }),
+    };
   } catch {
     return emptyGeoConfig();
   }
+}
+
+/** Whether two configs make the same table: the same source, policies and exceptions; how it is refreshed aside. */
+export function sameGeoTable(a: GeoIpConfig, b: GeoIpConfig): boolean {
+  const table = (config: GeoIpConfig) => JSON.stringify([config.source, config.policies, config.exceptions]);
+  return table(a) === table(b);
 }
 
 /** What is wrong where, for the form to say in its language. */
@@ -223,6 +247,7 @@ export function isGeoConfig(value: unknown): value is GeoIpConfig {
   if (typeof value !== 'object' || value === null) return false;
   const config = value as Record<string, unknown>;
   if (config['version'] !== 1 || (config['source'] !== 'rir' && config['source'] !== 'dbip') || !strings(config['exceptions']) || !Array.isArray(config['policies'])) return false;
+  if (!GEO_REFRESH.includes(config['refresh'] as GeoRefresh)) return false;
   return config['policies'].every((item: unknown) => {
     if (typeof item !== 'object' || item === null) return false;
     const policy = item as Record<string, unknown>;

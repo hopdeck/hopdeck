@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { emptyGeoConfig, geoTable, newGeoPolicy, type CountryRanges, type GeoIpConfig } from '@hopdeck/core';
+import { emptyGeoConfig, geoTable, newGeoPolicy, platform, type CountryRanges, type GeoIpConfig } from '@hopdeck/core';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Deployments, readTable } from '../firewall/deploy.ts';
-import { fileContext, persistChange, planPersist, type PersistTarget } from '../firewall/persist.ts';
+import { fileContext, persistChange, planPersist, tableLocation, type PersistTarget } from '../firewall/persist.ts';
+import { geoTimerStatus, installGeoTimer, removeGeoTimer, runGeoTimer } from './host.ts';
 import { hostTarget, testHost } from '../testing/test-host.ts';
 
 const MAIN_CONFIG: Record<string, string> = { debian: '/etc/nftables.conf', alma: '/etc/sysconfig/nftables.conf', alpine: '/etc/nftables.nft' };
@@ -105,6 +106,33 @@ describe.skipIf(testHost?.platform !== 'linux')('GeoIP on the test host', { time
     expect(Number(await sh('cut -d. -f1 /proc/uptime'))).toBeLessThan(300);
     const count = await sh("nft -j list set inet hopdeck_geoip p1_v4 | grep -o '\"prefix\"' | wc -l");
     expect(Number(count)).toBe(SIZE);
+  });
+
+  // The host fetches the data itself: a VM, which reaches the internet, or HOPDECK_TEST_NETWORK=1.
+  it.skipIf(testHost?.vmid === undefined && process.env['HOPDECK_TEST_NETWORK'] !== '1')('refreshes the table by itself with the timer hopdeck installs', async () => {
+    const timer = { ...root.deploy, executor: root.executor, access: root.access, platform: platform(root.facts.platform), systemd: root.facts.systemd };
+    const place = (await tableLocation(root, 'inet', 'hopdeck_geoip'))!;
+    expect(place.file).toBe(file);
+    // The same sets, now for real countries: the Vatican and Monaco, small enough for any host.
+    const real: GeoIpConfig = { ...config, source: 'dbip', policies: config.policies.map((policy, index) => ({ ...policy, countries: [index === 0 ? 'VA' : 'MC'] })) };
+    await installGeoTimer(timer, real, place);
+    expect(await geoTimerStatus(timer)).toMatchObject({ installed: true, how: systemd ? 'systemd' : 'periodic', missing: [] });
+    if (systemd) expect(await sh('systemctl is-enabled hopdeck-geoip.timer')).toBe('enabled\n');
+
+    let status = await runGeoTimer(timer);
+    for (let wait = 0; wait < 60 && status.last?.result !== 'ok' && status.last?.result !== 'error'; wait += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      status = await geoTimerStatus(timer);
+    }
+    expect(status.last).toMatchObject({ result: 'ok', source: 'dbip', version: expect.stringMatching(/^\d{4}-\d{2}$/) });
+    const vatican = await sh('nft list set inet hopdeck_geoip p1_v4');
+    expect(vatican).not.toContain('1.0.0.0/24');
+    expect(vatican).toMatch(/elements = \{/);
+    // The file for boot is the table as it is now.
+    expect(await sh('cat "$1"', file)).toBe(await sh('nft -s list table inet hopdeck_geoip'));
+
+    await removeGeoTimer(timer);
+    expect(await geoTimerStatus(timer)).toMatchObject({ installed: false });
   });
 
   it('takes the table out with its file and the include, when no policy is left', async () => {

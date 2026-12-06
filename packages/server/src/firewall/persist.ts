@@ -224,6 +224,14 @@ export async function tableSource(target: PersistTarget, family: Family, name: s
   return { ...source, rules: Object.fromEntries(fileRules(file.text, statement)) };
 }
 
+/** The file that defines a table, and the main file nft loads at boot; undefined where no file defines it. */
+export async function tableLocation(target: PersistTarget, family: Family, name: string): Promise<{ file: string; main: string } | undefined> {
+  const located = await bootConfig(target);
+  if (located.config === undefined) return undefined;
+  const site = findTableInConfig(located.config.root, family, name);
+  return site.file === undefined || site.problem !== undefined ? undefined : { file: site.file.path, main: located.config.main };
+}
+
 /**
  * What loading a definition with variables needs: the defines before the
  * table in its file. With `shown`, the table as the editor showed it, also

@@ -1,7 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { emptyGeoConfig, geoProblems, newGeoPolicy, nextPolicyId, type DeploymentView, type GeoIpConfig, type GeoPlan, type GeoPolicy, type GeoSource, type GeoSourceStatus } from '@hopdeck/core';
+import {
+  emptyGeoConfig,
+  GEO_REFRESH,
+  geoProblems,
+  newGeoPolicy,
+  nextPolicyId,
+  type DeploymentView,
+  type GeoHostState,
+  type GeoIpConfig,
+  type GeoPlan,
+  type GeoPolicy,
+  type GeoSource,
+  type GeoSourceStatus,
+} from '@hopdeck/core';
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api.ts';
 import { Callout } from '../components/Callout.tsx';
@@ -27,12 +40,12 @@ interface GeoIpPanelProps {
  */
 export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
   const { t, locale } = useI18n();
-  const [saved, setSaved] = useState<{ config: GeoIpConfig; tablePresent: boolean }>();
+  const [saved, setSaved] = useState<GeoHostState>();
   const [config, setConfig] = useState<GeoIpConfig>(emptyGeoConfig());
   const [sources, setSources] = useState<GeoSourceStatus[]>();
   const [exceptions, setExceptions] = useState('');
   const [dialog, setDialog] = useState<{ policy: GeoPolicy; isNew: boolean; opening: number }>();
-  const [busy, setBusy] = useState<'fetch' | 'plan'>();
+  const [busy, setBusy] = useState<'fetch' | 'plan' | 'refresh'>();
   const [error, setError] = useState<ErrorInfo>();
   const [notice, setNotice] = useState<string>();
   const [deploy, setDeploy] = useState<{ view: DeploymentView; lockout?: GeoPlan['lockout'] }>();
@@ -40,7 +53,7 @@ export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
 
   const load = useCallback(async () => {
     try {
-      const state = await api.get<{ config: GeoIpConfig; tablePresent: boolean }>(base);
+      const state = await api.get<GeoHostState>(base);
       setSaved(state);
       setConfig(state.config);
       setExceptions(state.config.exceptions.join('\n'));
@@ -54,6 +67,30 @@ export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // While the host's update runs, look again every few seconds.
+  const running = saved?.timer?.last?.result === 'running';
+  useEffect(() => {
+    if (!running) return;
+    const timer = setInterval(() => {
+      void api.get<GeoHostState>(base).then((state) => setSaved((current) => current && { ...current, ...(state.timer !== undefined && { timer: state.timer }) }), () => undefined);
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [running, base]);
+
+  async function refreshNow(how: 'timer' | 'refresh') {
+    setBusy('refresh');
+    setError(undefined);
+    try {
+      const state = await api.post<GeoHostState>(`${base}/${how}`);
+      setSaved((current) => current && { ...current, ...state, config: current.config });
+      onChanged();
+    } catch (caught) {
+      setError(toErrorInfo(caught));
+    } finally {
+      setBusy(undefined);
+    }
+  }
 
   const full: GeoIpConfig = { ...config, exceptions: exceptions.split(/[\s,]+/).filter((item) => item !== '') };
   const source = sources?.find((entry) => entry.source === config.source);
@@ -221,6 +258,67 @@ export function GeoIpPanel({ hostId, hostName, onChanged }: GeoIpPanelProps) {
           <span key={problem.value} className={styles.bad}>{geoProblemText(t, problem)}</span>
         ))}
       </label>
+
+      <section className={`card ${styles.source}`}>
+        <h3 className={styles.heading}>{t('geoip.refreshMode')}</h3>
+        <div className={styles.sources}>
+          {GEO_REFRESH.map((mode) => (
+            <label key={mode} className={styles.sourceOption}>
+              <input type="radio" name="geo-refresh" checked={config.refresh === mode} onChange={() => setConfig((current) => ({ ...current, refresh: mode }))} />
+              <span>
+                <strong>{t(`geoip.refresh.${mode}`)}</strong>
+                <span className={styles.sourceNote}>{t(`geoip.refresh.${mode}.note`)}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+        {saved.config.applied !== undefined && (
+          <p className={styles.sourceNote}>
+            {t('geoip.applied', { source: t(`geoip.source.${saved.config.applied.source}`), version: saved.config.applied.version, at: new Date(saved.config.applied.at).toLocaleString(locale) })}
+          </p>
+        )}
+        {saved.config.refresh === 'panel' && (
+          <div className={styles.status}>
+            {saved.auto !== undefined && (
+              <span className={saved.auto.result === 'error' ? styles.bad : styles.sourceNote}>
+                {t(`geoip.auto.${saved.auto.result}`, { at: new Date(saved.auto.at).toLocaleString(locale) })} {saved.auto.detail}
+              </span>
+            )}
+            <button type="button" className="btn btn-sm" disabled={busy !== undefined} onClick={() => void refreshNow('refresh')}>
+              {busy === 'refresh' ? <span className="spinner" aria-hidden="true" /> : <RefreshIcon />}
+              {t('geoip.auto.now')}
+            </button>
+          </div>
+        )}
+        {saved.config.refresh === 'host' && (
+          <div className={styles.status}>
+            {saved.timerError !== undefined && <span className={styles.bad}>{saved.timerError}</span>}
+            {saved.timer !== undefined && (
+              <>
+                <span className={styles.sourceNote}>
+                  {saved.timer.installed ? t(`geoip.timer.${saved.timer.how ?? 'systemd'}`) : t('geoip.timer.absent')}
+                  {saved.timer.missing.length > 0 && ` ${t('geoip.timer.missing', { tools: saved.timer.missing.join(', ') })}`}
+                </span>
+                {saved.timer.last !== undefined && (
+                  <span className={saved.timer.last.result === 'error' ? styles.bad : styles.sourceNote}>
+                    {t(`geoip.timer.last.${saved.timer.last.result}`, { at: new Date(saved.timer.last.at).toLocaleString(locale), version: saved.timer.last.version })}{' '}
+                    {/* The script says "138 ranges" when it is done; anything else, an error above all, as it said it. */}
+                    {saved.timer.last.result === 'ok' && /^\d+ ranges$/.test(saved.timer.last.detail)
+                      ? t('geoip.timer.ranges', { count: Number.parseInt(saved.timer.last.detail, 10), formatted: number.format(Number.parseInt(saved.timer.last.detail, 10)) })
+                      : saved.timer.last.detail}
+                  </span>
+                )}
+                {saved.timer.installed && (
+                  <button type="button" className="btn btn-sm" disabled={busy !== undefined || running} onClick={() => void refreshNow('timer')}>
+                    {busy === 'refresh' || running ? <span className="spinner" aria-hidden="true" /> : <RefreshIcon />}
+                    {t('geoip.timer.run')}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </section>
 
       <div className={table.bar}>
         <span className={table.note}>

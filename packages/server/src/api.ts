@@ -206,6 +206,13 @@ const ROUTES: Route[] = [
   },
   {
     method: 'POST',
+    pattern: /^\/api\/hosts\/([^/]+)\/geoip\/(timer|refresh)$/,
+    async handle(_req, [id, action], ctx) {
+      return { body: found(action === 'timer' ? await ctx.hosts.runGeoTimer(id!) : await ctx.hosts.refreshGeoNow(id!)) };
+    },
+  },
+  {
+    method: 'POST',
     pattern: /^\/api\/hosts\/([^/]+)\/geoip\/plan$/,
     async handle(req, [id], ctx) {
       const body = asObject(await readJson(req));

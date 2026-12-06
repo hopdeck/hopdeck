@@ -41,9 +41,9 @@ import type {
   TraceView,
   UsedKey,
 } from '@hopdeck/core';
-import { blockingPolicies, GEOIP_TABLE, geoProblems, geoTable } from '@hopdeck/core';
+import { blockingPolicies, GEOIP_TABLE, geoProblems, geoTable, sameGeoTable, type GeoHostState, type GeoTimerStatus } from '@hopdeck/core';
 import { GeoData } from '../geoip/data.ts';
-import { readGeoConfig, sshClient, writeGeoConfig, type GeoHostTarget } from '../geoip/host.ts';
+import { geoTimerStatus, installGeoTimer, readGeoConfig, removeGeoTimer, runGeoTimer, sshClient, writeGeoConfig, type GeoHostTarget } from '../geoip/host.ts';
 import { cpuPercent, liveState, parseUsage, platform, USAGE_COMMAND, type CpuSample, type DhcpHost, type HostUsage, type UciChange, type UciConfig, type UciHistoryDetail, type UciHistoryState, type UciPlanView } from '@hopdeck/core';
 import { HostError } from './errors.ts';
 import { Deployments, firewallReadOnly, readTable, type DeployLogEntry, type DeployTarget } from '../firewall/deploy.ts';
@@ -56,7 +56,7 @@ import { readPacketLog } from '../firewall/packet-log.ts';
 import { enableForwarding, readNetwork, readRoute } from './network.ts';
 import { collectFacts } from './facts.ts';
 import { HostKeys } from './host-keys.ts';
-import { enableService, fileContext, persistChange, persistenceStatus, planPersist, saveTable, tableSource, type PersistTarget } from '../firewall/persist.ts';
+import { enableService, fileContext, persistChange, persistenceStatus, planPersist, saveTable, tableLocation, tableSource, type PersistTarget } from '../firewall/persist.ts';
 import { LocalExecutor } from './local.ts';
 import { detectPrivilege, runNft, type NftAccess } from './privilege.ts';
 import { isValidDestination, SshExecutor } from './ssh.ts';
@@ -116,6 +116,9 @@ export interface HostManagerOptions {
   geoData?: GeoData;
 }
 
+/** How old a source's data may be before the panel's hourly look fetches it again. */
+const GEO_MAX_AGE_MS = 20 * 60 * 60_000;
+
 /** Bad input for a new host: an invalid or duplicate destination, a name too long. */
 export class InvalidHostError extends Error {
   override name = 'InvalidHostError';
@@ -140,12 +143,21 @@ export class HostManager {
   readonly #geoData: GeoData;
   /** GeoIP policies whose table a deployment changes: saved on the host once the change is kept. */
   readonly #geoPending = new Map<string, { hostId: string; config: GeoIpConfig }>();
+  /** The panel's last refresh of each host's GeoIP table, and why a timer could not be set up. */
+  readonly #geoAuto = new Map<string, NonNullable<GeoHostState['auto']>>();
+  readonly #geoTimerErrors = new Map<string, string>();
+  readonly #geoInterval: ReturnType<typeof setInterval>;
 
   private constructor(options: HostManagerOptions) {
     this.#options = options;
     this.#sshKeys = options.sshKeys ?? new SshKeys({ configFile: options.sshConfigFile, runtimeDir: options.controlDir, sshDir: options.sshDir });
     this.#keyLogin = new KeyLogin({ keys: this.#sshKeys, configFile: options.sshConfigFile });
     this.#geoData = options.geoData ?? new GeoData({ directory: join(options.configDir, 'geoip') });
+    // Every hour: hosts that let the panel refresh their GeoIP table get each new release.
+    this.#geoInterval = setInterval(() => {
+      for (const entry of this.#entries.values()) void this.#autoRefreshGeo(entry);
+    }, 60 * 60_000);
+    this.#geoInterval.unref();
     this.#hostKeys = options.hostKeys ?? new HostKeys({ configFile: options.sshConfigFile });
     const entryOf = (hostId: string) => {
       const entry = this.#entries.get(hostId);
@@ -318,6 +330,7 @@ export class HostManager {
         if (geo !== undefined && view.state === 'confirmed') {
           this.#geoPending.delete(id);
           await writeGeoConfig(this.#geoTarget(entry), geo.config);
+          await this.#syncGeoTimer(entry, geo.config);
         }
         return view;
       }
@@ -456,12 +469,120 @@ export class HostManager {
   }
 
   /** A host's GeoIP policies, and whether their table is there now. */
-  async geoState(id: string): Promise<{ config: GeoIpConfig; tablePresent: boolean } | undefined> {
+  async geoState(id: string): Promise<GeoHostState | undefined> {
     const entry = this.#entries.get(id);
     if (entry === undefined) return undefined;
     const config = await readGeoConfig(this.#geoTarget(entry));
     const table = await readTable(this.#access(entry), 'inet', GEOIP_TABLE);
-    return { config, tablePresent: table !== undefined };
+    const auto = this.#geoAuto.get(id);
+    const timerError = this.#geoTimerErrors.get(id);
+    let timer: GeoTimerStatus | undefined;
+    if (config.refresh === 'host' && entry.kind !== 'sandbox') timer = await geoTimerStatus(this.#geoTimerTarget(entry)).catch(() => undefined);
+    return {
+      config,
+      tablePresent: table !== undefined,
+      ...(auto !== undefined && { auto }),
+      ...(timer !== undefined && { timer }),
+      ...(timerError !== undefined && { timerError }),
+    };
+  }
+
+  /** Starts the host's GeoIP update now, in the background; its status says when it is done. */
+  async runGeoTimer(id: string): Promise<GeoHostState | undefined> {
+    const entry = this.#entries.get(id);
+    if (entry === undefined) return undefined;
+    await runGeoTimer(this.#geoTimerTarget(entry));
+    return this.geoState(id);
+  }
+
+  /** Looks at a host's data now, as the panel does every hour in refresh mode panel. */
+  async refreshGeoNow(id: string): Promise<GeoHostState | undefined> {
+    const entry = this.#entries.get(id);
+    if (entry === undefined) return undefined;
+    await this.#autoRefreshGeo(entry, true);
+    return this.geoState(id);
+  }
+
+  /**
+   * The panel's own refresh, for the hosts that want it (refresh mode
+   * panel): when a source has a newer release than the host's table was
+   * made from, the table is made again and applied as any change is, the
+   * watchdog armed and a new SSH connection tried, and kept without asking.
+   * Where something needs a person (a policy would cut hopdeck's own
+   * connection, the file is not the live table, another change waits),
+   * nothing is applied, and the tab says why.
+   */
+  async #autoRefreshGeo(entry: Entry, now = false): Promise<void> {
+    if (entry.status.state !== 'connected' || this.#platform(entry).firewall !== 'nft') return;
+    const record = (result: 'ok' | 'error' | 'skipped', detail: string, version?: string): void => {
+      this.#geoAuto.set(entry.id, { at: new Date().toISOString(), result, detail, ...(version !== undefined && { version }) });
+    };
+    try {
+      const config = await readGeoConfig(this.#geoTarget(entry));
+      if (config.refresh !== 'panel' || !config.policies.some((policy) => policy.enabled)) return;
+      const dataset = await this.#geoData.fresh(config.source, now ? 0 : GEO_MAX_AGE_MS);
+      if (config.applied?.source === config.source && config.applied.version === dataset.version) {
+        if (now) record('ok', 'the table is made from the latest release', dataset.version);
+        return;
+      }
+      if (this.#deployments.busy(entry.id)) return record('skipped', 'another change is under way on the host; next time', dataset.version);
+      const definition = geoTable(config, dataset.countries)!;
+      const client = entry.kind === 'ssh' ? await sshClient(entry.executor) : undefined;
+      if (client !== undefined && blockingPolicies(config, dataset.countries, client.address, client.port).length > 0) {
+        return record('error', `the new release would drop hopdeck's own connection from ${client.address}; review it in the tab`, dataset.version);
+      }
+      const planned = await this.prepareDeployment(entry.id, [{ kind: 'replace', family: 'inet', table: GEOIP_TABLE, definition }]);
+      if (planned === undefined) return;
+      const persist = planned.persist;
+      const saving = persist?.tables[0];
+      const blocked =
+        planned.state !== 'planned'
+          ? planned.validation.message
+          : persist?.problem !== undefined
+            ? persist.problem.detail
+            : saving?.choice !== undefined || saving?.problem !== undefined
+              ? (saving.choice?.detail ?? saving.problem?.detail ?? '')
+              : undefined;
+      if (blocked !== undefined) {
+        if (planned.state === 'planned') await this.deployment(planned.id, 'discard');
+        return record('error', `not applied, as it needs a person: ${blocked}`, dataset.version);
+      }
+      this.#geoPending.set(planned.id, { hostId: entry.id, config: { ...config, applied: { source: config.source, version: dataset.version, at: new Date().toISOString() } } });
+      const applied = await this.deployment(planned.id, 'apply');
+      if (applied?.state !== 'awaiting-confirmation') {
+        this.#geoPending.delete(planned.id);
+        return record('error', `applying failed: ${applied?.outcome?.detail ?? applied?.state ?? 'unknown'}`, dataset.version);
+      }
+      const kept = await this.deployment(planned.id, 'confirm');
+      if (kept?.state !== 'confirmed') return record('error', `not kept: ${kept?.outcome?.detail ?? kept?.state ?? 'unknown'}`, dataset.version);
+      record('ok', `applied release ${dataset.version}`, dataset.version);
+    } catch (error) {
+      record('error', error instanceof HostError ? error.detail || error.code : error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /** The timer on the host follows the policies: there in refresh mode host with a table to refresh, else not. */
+  async #syncGeoTimer(entry: Entry, config: GeoIpConfig): Promise<void> {
+    if (entry.kind === 'sandbox') return;
+    const target = this.#geoTimerTarget(entry);
+    try {
+      const wanted = config.refresh === 'host' && config.policies.some((policy) => policy.enabled);
+      if (!wanted) {
+        if ((await geoTimerStatus(target)).installed) await removeGeoTimer(target);
+      } else {
+        const place = await tableLocation(this.#persistTarget(entry), 'inet', GEOIP_TABLE);
+        if (place === undefined) throw new HostError('persistence-unavailable', 'no file loaded at boot defines the GeoIP table, so the timer would have nowhere to write it');
+        await installGeoTimer(target, config, place);
+      }
+      this.#geoTimerErrors.delete(entry.id);
+    } catch (error) {
+      this.#geoTimerErrors.set(entry.id, error instanceof HostError ? error.detail || error.code : String(error));
+    }
+  }
+
+  #geoTimerTarget(entry: Entry): GeoHostTarget & { systemd: boolean } {
+    const status = entry.status as Extract<HostStatus, { state: 'connected' }>;
+    return { ...this.#geoTarget(entry), systemd: status.facts.systemd };
   }
 
   /**
@@ -478,17 +599,27 @@ export class HostManager {
     if (problems.length > 0) throw new HostError('invalid-definition', `GeoIP policies with problems: ${JSON.stringify(problems)}`);
     const definition = geoTable(config, dataset.countries);
     const present = (await readTable(this.#access(entry), 'inet', GEOIP_TABLE)) !== undefined;
+    const saved = await readGeoConfig(this.#geoTarget(entry));
+    // Only how it is refreshed changed: the table stays as it is.
+    if (present && sameGeoTable(config, saved)) {
+      const next = { ...config, ...(saved.applied !== undefined && { applied: saved.applied }) };
+      await writeGeoConfig(this.#geoTarget(entry), next);
+      await this.#syncGeoTimer(entry, next);
+      return { saved: true };
+    }
     const client = entry.kind === 'ssh' ? await sshClient(entry.executor) : undefined;
     const cut = client === undefined ? [] : blockingPolicies(config, dataset.countries, client.address, client.port);
     const lockout = client === undefined || cut.length === 0 ? undefined : { ...client, policies: cut.map((policy) => policy.name || policy.id) };
     if (definition === undefined && !present) {
       await writeGeoConfig(this.#geoTarget(entry), config);
+      await this.#syncGeoTimer(entry, config);
       return { saved: true, ...(lockout !== undefined && { lockout }) };
     }
     const change: TableChange = definition === undefined ? { kind: 'delete', family: 'inet', table: GEOIP_TABLE } : { kind: 'replace', family: 'inet', table: GEOIP_TABLE, definition };
     const deployment = await this.prepareDeployment(id, [change]);
     if (deployment === undefined) return undefined;
-    if (deployment.state === 'planned') this.#geoPending.set(deployment.id, { hostId: id, config });
+    const applied = definition === undefined ? {} : { applied: { source: config.source, version: dataset.version, at: new Date().toISOString() } };
+    if (deployment.state === 'planned') this.#geoPending.set(deployment.id, { hostId: id, config: { ...config, ...applied } });
     return { deployment, ...(lockout !== undefined && { lockout }) };
   }
 
@@ -687,6 +818,7 @@ export class HostManager {
 
   /** Ends what hopdeck started for its hosts: its own ssh-agent, if any. */
   async close(): Promise<void> {
+    clearInterval(this.#geoInterval);
     for (const entry of this.#entries.values()) closeExecutor(entry.executor);
     await this.#sshKeys.close();
   }

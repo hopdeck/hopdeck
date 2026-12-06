@@ -47,7 +47,7 @@ export function GeoPolicyDialog({ policy, isNew, opening, countries, onSave, onC
     interfaces: interfaces.split(/[\s,]+/).filter((name) => name !== ''),
     ...(form.ports !== undefined && { ports: { ...form.ports, ports } }),
   };
-  const config: GeoIpConfig = { version: 1, source: 'rir', policies: [full], exceptions: [] };
+  const config: GeoIpConfig = { version: 1, source: 'rir', policies: [full], exceptions: [], refresh: 'manual' };
   const problems = geoProblems(config, countries === undefined ? undefined : new Set(Object.keys(countries)));
   const { errorOf, invalid } = fieldErrors(problems, (problem) => geoProblemText(t, problem), touched, revealed);
   const edit = (field: string, next: Partial<GeoPolicy>) => {
