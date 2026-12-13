@@ -4,6 +4,7 @@
 import {
   emptyGeoConfig,
   GEO_REFRESH,
+  GEOIP_TABLE,
   geoProblems,
   newGeoPolicy,
   nextPolicyId,
@@ -25,7 +26,8 @@ import { useI18n } from '../i18n/I18nProvider.tsx';
 import { DeploymentDialog } from '../firewall/deploy/DeploymentDialog.tsx';
 import table from '../openwrt/OpenWrt.module.css';
 import { UciPlanDialog } from '../openwrt/UciPlanDialog.tsx';
-import { countryName, geoProblemText, GeoPolicyDialog } from './GeoPolicyDialog.tsx';
+import { countryName } from './countries.ts';
+import { geoProblemText, GeoPolicyDialog } from './GeoPolicyDialog.tsx';
 import styles from './GeoIp.module.css';
 
 interface GeoIpPanelProps {
@@ -105,6 +107,12 @@ export function GeoIpPanel({ hostId, hostName, zones, onChanged }: GeoIpPanelPro
   const enabled = full.policies.some((policy) => policy.enabled);
   // The table follows the policies; a missing one with policies on is something to deploy too.
   const outOfStep = saved !== undefined && enabled !== saved.tablePresent;
+  // The panel's data is of another release than what the host has: to review, unless something else refreshes it.
+  const isOld = (release: { source?: GeoSource; version?: string | undefined } | undefined) => source?.version !== undefined && (release?.source !== config.source || release.version !== source.version);
+  const countrySets = saved?.countrySets ?? [];
+  const outdated =
+    (enabled && saved?.tablePresent === true && isOld(saved.config.applied)) ||
+    countrySets.some((set) => set.editable && isOld({ ...(set.source !== undefined && { source: set.source }), version: set.release }));
   const number = new Intl.NumberFormat(locale);
 
   async function refresh(which: GeoSource) {
@@ -258,6 +266,38 @@ export function GeoIpPanel({ hostId, hostName, zones, onChanged }: GeoIpPanelPro
         </table>
       )}
 
+      {countrySets.length > 0 && (
+        <section className={styles.exceptions}>
+          <h3 className={styles.heading}>{t('geoip.sets')}</h3>
+          <p className={table.note}>{t('geoip.setsHint')}</p>
+          <table className={table.table}>
+            <thead>
+              <tr>
+                <th>{t('geoip.sets.table')}</th>
+                <th>{t('geoip.policy.countries')}</th>
+                <th>{t('rule.ipVersion')}</th>
+                <th className={table.numeric}>{t('geoip.ranges')}</th>
+                <th>{t('geoip.sets.release')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {countrySets.map((set) => (
+                <tr key={`${set.family} ${set.table} ${set.name}`}>
+                  <td className={`${table.mono} ${table.nowrap}`}>{set.family} {set.table}</td>
+                  <td className={table.mono} title={set.countries.map((cc) => countryName(locale, cc)).join(', ')}>{set.countries.join(' ')}</td>
+                  <td>{set.name.endsWith('_v6') ? 'IPv6' : 'IPv4'}</td>
+                  <td className={table.numeric}>{number.format(set.networks)}</td>
+                  <td>
+                    {set.source === undefined ? <span className={table.muted}>{t('geoip.sets.unknown')}</span> : `${t(`geoip.source.${set.source}`)}, ${set.release}`}
+                    {!set.editable && <div className={styles.bad}>{t('geoip.sets.notManaged')}</div>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
       <label className={styles.exceptions}>
         <span className={styles.heading}>{t('geoip.exceptions')}</span>
         <textarea className="input mono" rows={3} value={exceptions} placeholder="203.0.113.7, 198.51.100.0/24" spellCheck={false} onChange={(event) => setExceptions(event.target.value)} />
@@ -333,8 +373,9 @@ export function GeoIpPanel({ hostId, hostName, zones, onChanged }: GeoIpPanelPro
         <span className={table.note}>
           {uci ? t(saved.tablePresent ? 'geoip.uci.present' : 'geoip.uci.absent') : t(saved.tablePresent ? 'geoip.tablePresent' : 'geoip.tableAbsent')}
           {changed && ` ${t('geoip.unsaved')}`}
+          {!changed && outdated && ` ${t('geoip.outdated', { version: source!.version! })}`}
         </span>
-        <button type="button" className="btn btn-primary" disabled={busy !== undefined || problems.length > 0 || (!changed && !outOfStep)} onClick={() => void review()}>
+        <button type="button" className="btn btn-primary" disabled={busy !== undefined || problems.length > 0 || (!changed && !outOfStep && !outdated)} onClick={() => void review()}>
           {busy === 'plan' && <span className="spinner" aria-hidden="true" />}
           {t('geoip.review')}
         </button>
@@ -387,7 +428,7 @@ export function GeoIpPanel({ hostId, hostName, zones, onChanged }: GeoIpPanelPro
             <Callout tone="danger" icon={<AlertIcon />} title={t('geoip.lockout', { address: deploy.lockout.address, policies: deploy.lockout.policies.join(', ') })} role="alert">
               {t('geoip.lockoutHint')}
             </Callout>
-          ) : deploy !== undefined ? (
+          ) : deploy?.view.tables.some((changed) => changed.name === GEOIP_TABLE) === true ? (
             <Callout tone="info" icon={<InfoIcon />} title={t('geoip.deployNote')} />
           ) : undefined
         }

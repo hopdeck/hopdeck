@@ -4,6 +4,8 @@
 import {
   blockKey,
   chainKey,
+  countrySetOf,
+  isCountrySet,
   isManaged,
   parseSetBlock,
   ruleForm,
@@ -25,6 +27,7 @@ import { Segmented } from '../../components/Segmented.tsx';
 import type { EditorMode } from '../edit/TableEditor.tsx';
 import { ErrorCallout, type ErrorInfo } from '../../components/ErrorCallout.tsx';
 import { AlertIcon, CheckIcon, PlusIcon, RefreshIcon } from '../../components/icons.tsx';
+import { countryName } from '../../geoip/countries.ts';
 import { useI18n } from '../../i18n/I18nProvider.tsx';
 import { chainAnchor, counterSource, formatBytes, priorityText, ruleCounter, tableCounts, type RulesetModel } from './model.ts';
 import type { LiveInfo } from './useLive.ts';
@@ -225,6 +228,7 @@ function TableCard({ node, owner, model, actions, live, mode }: TableCardProps) 
   const [elements, setElements] = useState<{ kind: 'set' | 'map'; name: string }>();
   const elementsBlock = elements && model.listing.blocks.get(blockKey(family, name, elements.kind, elements.name));
   const counts = tableCounts(node);
+  const countrySets = new Set(node.sets.filter((set) => countriesOf(set, node, model) !== undefined).map((set) => set.name));
   const summary = [
     t('counts.chains', { count: counts.chains }),
     t('counts.rules', { count: counts.rules }),
@@ -281,7 +285,7 @@ function TableCard({ node, owner, model, actions, live, mode }: TableCardProps) 
 
       <div className={styles.chains}>
         {node.chains.map((chain) => (
-          <Chain key={chain.chain.name} chain={chain} node={node} model={model} live={live} mode={mode} />
+          <Chain key={chain.chain.name} chain={chain} node={node} model={model} live={live} mode={mode} countrySets={countrySets} />
         ))}
       </div>
 
@@ -290,7 +294,7 @@ function TableCard({ node, owner, model, actions, live, mode }: TableCardProps) 
           <h3 className={styles.groupTitle}>{t('ruleset.setsAndMaps')}</h3>
           {node.sets.map((set) => (
             <SetItem key={`set ${set.name}`} kind="set" set={set} node={node} model={model}
-              onElements={canEdit ? () => setElements({ kind: 'set', name: set.name }) : undefined} />
+              onElements={canEdit && !countrySets.has(set.name) ? () => setElements({ kind: 'set', name: set.name }) : undefined} />
           ))}
           {node.maps.map((map) => (
             <SetItem key={`map ${map.name}`} kind="map" set={map} node={node} model={model}
@@ -349,9 +353,11 @@ interface ChainProps {
   model: RulesetModel;
   live: LiveInfo | undefined;
   mode: RulesMode;
+  /** The table's sets that hopdeck makes of countries. */
+  countrySets: ReadonlySet<string>;
 }
 
-function Chain({ chain, node, model, live, mode }: ChainProps) {
+function Chain({ chain, node, model, live, mode, countrySets }: ChainProps) {
   const { t, locale } = useI18n();
   const { family, name: table } = node.table;
   const { name, type, hook, policy } = chain.chain;
@@ -399,6 +405,7 @@ function Chain({ chain, node, model, live, mode }: ChainProps) {
         <RuleGrid
           showRates={live !== undefined && rules.some(({ counter }) => counter !== undefined)}
           showHandles
+          countrySets={countrySets}
           rows={rules.map(({ rule, text, form, counter, rate }) => ({
             key: String(rule.handle),
             text: text ?? JSON.stringify(rule.expr),
@@ -458,10 +465,22 @@ interface SetItemProps {
   onElements: (() => void) | undefined;
 }
 
+/** The countries of a set hopdeck makes for rules that name them; undefined for any other set. */
+function countriesOf(set: NftSet, node: TableNode, model: RulesetModel): string[] | undefined {
+  // Its comment comes before its elements, of which there may be thousands of lines.
+  const block = countrySetOf(set.name) && model.listing.blocks.get(blockKey(node.table.family, node.table.name, 'set', set.name));
+  return block !== undefined && isCountrySet(set.name, block.slice(0, 1000).split('\n')) ? countrySetOf(set.name)!.countries : undefined;
+}
+
 function SetItem({ kind, set, node, model, onElements }: SetItemProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const countries = kind === 'set' ? countriesOf(set, node, model) : undefined;
   const type = typeText(set.type) + (kind === 'map' && set.map !== undefined ? ` : ${typeText(set.map)}` : '');
-  const details = [type, ...(set.flags ?? []), t('counts.elements', { count: set.elem?.length ?? 0 })].filter(Boolean);
+  const held = set.elem?.length ?? 0;
+  const details =
+    countries !== undefined
+      ? ['GeoIP', countries.map((cc) => countryName(locale, cc)).join(', '), t('geoip.networks', { count: held, formatted: new Intl.NumberFormat(locale).format(held) })]
+      : [type, ...(set.flags ?? []), t('counts.elements', { count: held })].filter(Boolean);
   return (
     <BlockItem kind={kind} name={set.name} node={node} model={model} fallback={set}>
       <span className={styles.itemMeta}>{details.join(' · ')}</span>

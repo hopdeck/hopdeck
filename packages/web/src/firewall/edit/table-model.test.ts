@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { editableTable, editSetBlock, emptyRule, findTable, newSetBlock, renderRule, renderTable, setSpecOf } from '@hopdeck/core';
+import { COUNTRY_SET_COMMENT, countrySetBlock, editableTable, editSetBlock, emptyRule, findTable, newSetBlock, renderRule, renderTable, setSpecOf } from '@hopdeck/core';
 import { describe, expect, it } from 'vitest';
 import basicJson from '../../../../core/test/fixtures/basic.json' with { type: 'json' };
 import basicListing from '../../../../core/test/fixtures/basic.listing?raw';
 import rulesJson from '../../../../core/test/fixtures/rules.json' with { type: 'json' };
 import rulesListing from '../../../../core/test/fixtures/rules.listing?raw';
 import { buildModel } from '../ruleset/model.ts';
-import { addedChain, definitionOf, initialChains, liveSource, newTableSource, type ChainState } from './table-model.ts';
+import { addedChain, definitionOf, initialChains, liveSource, newTableSource, withCountrySets, type ChainState } from './table-model.ts';
 
 const model = buildModel({ json: rulesJson, listing: rulesListing, readAt: '2026-09-25T12:00:00Z' });
 const node = findTable(model.ruleset, 'inet', 't')!;
@@ -164,5 +164,65 @@ describe('editor sources', () => {
     expect(definitionOf(newTableSource('netdev', 'x', { template: 'empty', ssh: true }).table, [], []).text).toBe(
       'table netdev x {\n\tcomment "managed by hopdeck"\n}\n',
     );
+  });
+});
+
+describe('sets of countries', () => {
+  const lines = [
+    'table inet web { # handle 1',
+    '\tcomment "managed by hopdeck"',
+    '\tset geo_de_pl_v4 { # handle 2',
+    '\t\ttype ipv4_addr',
+    '\t\tflags interval',
+    '\t\tauto-merge',
+    `\t\tcomment "${COUNTRY_SET_COMMENT}"`,
+    '\t\telements = { 192.0.2.0/24, 198.51.100.0/24,',
+    '\t\t\t     203.0.113.0/24 }',
+    '\t}',
+    '',
+    '\tchain input { # handle 3',
+    '\t\ttype filter hook input priority filter; policy accept;',
+    '\t\tip saddr @geo_de_pl_v4 drop # handle 4',
+    '\t}',
+    '}',
+    '',
+  ];
+  const json = {
+    nftables: [
+      { table: { family: 'inet', name: 'web', handle: 1, comment: 'managed by hopdeck' } },
+      { set: { family: 'inet', name: 'geo_de_pl_v4', table: 'web', type: 'ipv4_addr', handle: 2, flags: ['interval'], elem: ['a', 'b', 'c'] } },
+      { chain: { family: 'inet', table: 'web', name: 'input', handle: 3, type: 'filter', hook: 'input', prio: 0, policy: 'accept' } },
+      {
+        rule: {
+          family: 'inet', table: 'web', chain: 'input', handle: 4,
+          expr: [{ match: { op: '==', left: { payload: { protocol: 'ip', field: 'saddr' } }, right: '@geo_de_pl_v4' } }, { drop: null }],
+        },
+      },
+    ],
+  };
+  const web = buildModel({ json, listing: lines.join('\n'), readAt: '2026-12-13T12:00:00Z' });
+  const source = liveSource(web, findTable(web.ruleset, 'inet', 'web')!)!;
+  const define = (chains: ChainState[]) => definitionOf(source.table, chains, withCountrySets(source.sets, chains, source.chains)).text;
+  const withRows = (edit: (rows: ChainState['rows']) => ChainState['rows']) => source.chains.map((state) => ({ ...state, rows: edit(state.rows) }));
+  const row = (text: string) => ({ key: text, handle: undefined, text, form: undefined, status: 'new' as const });
+
+  it('are declared without the networks the host has, which are counted', () => {
+    expect(source.sets).toMatchObject([{ networks: 3, isNew: false, block: { lines: countrySetBlock('geo_de_pl_v4').lines } }]);
+    expect(source.original).not.toContain('192.0.2.0');
+    expect(define(source.chains)).toBe(source.original);
+  });
+
+  it('come with a rule that names them, and go with the last one that did', () => {
+    const more = define(withRows((rows) => [...rows, row('ip6 saddr != @geo_fr_v6 tcp dport 22 drop'), row('ip6 daddr @geo_fr_v6 drop')]));
+    expect(more.match(/set geo_\w+/g)).toEqual(['set geo_de_pl_v4', 'set geo_fr_v6']);
+    expect(more).toContain(countrySetBlock('geo_fr_v6').lines.join('\n'));
+    expect(define(withRows(() => []))).not.toContain('geo_');
+    // Another in its place leaves no empty line behind.
+    expect(define(withRows(() => [row('ip saddr @geo_mc_v4 drop')]))).toContain(`managed by hopdeck"\n${countrySetBlock('geo_mc_v4').lines.join('\n')}\n\n\tchain input {`);
+  });
+
+  it('stay when no rule named them to begin with', () => {
+    const bare = withRows(() => []);
+    expect(withCountrySets(source.sets, bare, bare)).toEqual(source.sets);
   });
 });

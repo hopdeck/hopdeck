@@ -8,6 +8,9 @@ import {
   elementChangeScript,
   elementParts,
   elementProblem,
+  emptyCountrySets,
+  fillCountrySets,
+  isCountrySet,
   isManaged,
   nftName,
   oneLine,
@@ -21,12 +24,16 @@ import {
   stripHandles,
   tableOwner,
   tableText,
+  withCountryElementsCounted,
+  withCountryElementsOf,
   withManagedComment,
+  withoutCountryElements,
   withTableComments,
   type DeploymentTable,
   type DeploymentView,
   type Executor,
   type Family,
+  type GeoDataset,
   type HostKind,
   type Listing,
   type PersistChoices,
@@ -77,12 +84,22 @@ export interface DeploymentsOptions {
    * live one rule for rule.
    */
   fileContext?: (target: DeployTarget, family: Family, name: string, shown: string | undefined) => Promise<FileContext | undefined>;
+  /** The countries' networks from the source the host uses, for the sets of countries that rules name. */
+  countries?: (target: DeployTarget) => Promise<GeoDataset>;
   /** Plans how a change will be saved for boot, to show before it is applied. */
   planPersist?: (target: DeployTarget, inputs: readonly PersistInput[]) => Promise<{ plan: PersistPlan; basis: PersistBasis } | undefined>;
   /** Saves a kept change for boot, as planned, with the user's choices; undefined where nothing boots (the sandbox). */
   afterConfirm?: (view: DeploymentView, target: DeployTarget, persist: { inputs: readonly PersistInput[]; basis: PersistBasis | undefined; choices: PersistChoices }) => Promise<PersistResult | undefined>;
   /** Then records it in the host's history. */
   record?: (view: DeploymentView, target: DeployTarget) => Promise<NonNullable<DeploymentView['recorded']>>;
+}
+
+export interface PrepareOptions {
+  restoredFrom?: number;
+  /** Keeps no history version of the change: only networks of countries change, of which the history keeps none. */
+  unrecorded?: boolean;
+  /** Fills every set of countries of the definitions from the data, instead of keeping the networks the live ones have. */
+  refreshCountries?: boolean;
 }
 
 /** What a definition written with a file's variables needs: see DeploymentsOptions.fileContext. */
@@ -111,6 +128,7 @@ interface Deployment {
   watchdogCommand: readonly string[] | undefined;
   /** What saving the change for boot needs: the tables, and what planning saw. */
   persist: { inputs: PersistInput[]; basis: PersistBasis | undefined };
+  unrecorded: boolean;
 }
 
 const PLAN_LIFETIME_MS = 15 * 60_000;
@@ -155,6 +173,7 @@ export class Deployments {
   readonly #log: DeploymentsOptions['log'];
   readonly #planPersist: DeploymentsOptions['planPersist'];
   readonly #fileContext: DeploymentsOptions['fileContext'];
+  readonly #countries: DeploymentsOptions['countries'];
   readonly #afterConfirm: DeploymentsOptions['afterConfirm'];
   readonly #recordKept: DeploymentsOptions['record'];
   /** Hosts with an apply, confirmation or rollback under way, and how many. */
@@ -165,6 +184,7 @@ export class Deployments {
     this.#log = options.log;
     this.#planPersist = options.planPersist;
     this.#fileContext = options.fileContext;
+    this.#countries = options.countries;
     this.#afterConfirm = options.afterConfirm;
     this.#recordKept = options.record;
   }
@@ -184,7 +204,7 @@ export class Deployments {
   }
 
   /** Checks the changes against ownership rules and nft -c, and stages files on the host. Nothing changes yet. */
-  async prepare(target: DeployTarget, changes: readonly TableChange[], options: { restoredFrom?: number } = {}): Promise<DeploymentView> {
+  async prepare(target: DeployTarget, changes: readonly TableChange[], options: PrepareOptions = {}): Promise<DeploymentView> {
     const readOnly = firewallReadOnly(target.platform);
     if (readOnly !== undefined) throw new HostError('platform-read-only', readOnly);
     if (changes.length === 0) throw new HostError('invalid-definition', 'no changes');
@@ -192,6 +212,8 @@ export class Deployments {
     const tables: DeploymentTable[] = [];
     const annotated = new Map<string, string>();
     const shownTables = new Map<string, string>();
+    let dataset: GeoDataset | undefined;
+    const filled: NonNullable<DeploymentView['countrySets']>['sets'] = [];
     for (const change of changes) {
       const label = `${change.family} ${change.table}`;
       if (seen.has(label)) throw new HostError('invalid-definition', `${label} is changed twice`);
@@ -204,7 +226,13 @@ export class Deployments {
         (change.definition.includes('$') || (change.base !== undefined && comparable(change.base) !== comparable(current.text)));
       const context = fromFile && this.#fileContext !== undefined ? await this.#fileContext(target, change.family, change.table, change.base).catch(() => undefined) : undefined;
       if (context?.aligned === true && change.kind === 'replace' && change.base !== undefined) shownTables.set(label, change.base);
-      const table = planTable(change, current, target.manualOverride, context);
+      // Sets of countries come declared only: those the host has keep their networks, the others take them from the data.
+      const wanted = change.kind !== 'replace' ? [] : emptyCountrySets(knownCountries(change.definition, current?.text, options.refreshCountries === true));
+      if (wanted.length > 0 && this.#countries !== undefined) {
+        dataset ??= await this.#countries(target);
+        filled.push(...wanted.map((name) => ({ family: change.family, table: change.table, name })));
+      }
+      const table = planTable(change, current, target.manualOverride, context, { dataset, refresh: options.refreshCountries === true });
       if (table.inPlace !== undefined) annotated.set(label, current!.annotated);
       tables.push(table);
     }
@@ -270,10 +298,11 @@ export class Deployments {
         directory,
       },
       manualOverride: target.manualOverride,
+      ...(dataset !== undefined && { countrySets: { source: dataset.source, version: dataset.version, sets: filled } }),
       ...(options.restoredFrom !== undefined && { restoredFrom: options.restoredFrom }),
       ...(persist !== undefined && { persist: persist.plan }),
     };
-    this.#deployments.set(view.id, { view, annotated, staging, createdAt: Date.now(), watchdogCommand: watchdog?.argv, persist: { inputs, basis: persist?.basis } });
+    this.#deployments.set(view.id, { view, annotated, staging, createdAt: Date.now(), watchdogCommand: watchdog?.argv, persist: { inputs, basis: persist?.basis }, unrecorded: options.unrecorded === true });
     return view;
   }
 
@@ -370,7 +399,7 @@ export class Deployments {
   }
 
   async #confirm(id: string, target: DeployTarget, choices: PersistChoices): Promise<DeploymentView> {
-    const { view, staging, persist } = this.#require(id, 'awaiting-confirmation');
+    const { view, staging, persist, unrecorded } = this.#require(id, 'awaiting-confirmation');
     const remaining = Date.parse(view.deadline!) - Date.now();
     await disarm(target, staging);
     if (remaining < RACE_MARGIN_MS) {
@@ -385,7 +414,7 @@ export class Deployments {
       const persisted = await this.#afterConfirm(view, target, { ...persist, choices });
       if (persisted !== undefined) view.persisted = persisted;
     }
-    if (this.#recordKept !== undefined) view.recorded = await this.#recordKept(view, target);
+    if (this.#recordKept !== undefined && !unrecorded) view.recorded = await this.#recordKept(view, target);
     return view;
   }
 
@@ -468,7 +497,13 @@ export class Deployments {
  * tables it manages, unless Manual override is on; tables with xt expressions
  * never, because nft cannot recreate those statements.
  */
-export function planTable(change: TableChange, current: CurrentTable | undefined, manualOverride: boolean, context?: FileContext): DeploymentTable {
+export function planTable(
+  change: TableChange,
+  current: CurrentTable | undefined,
+  manualOverride: boolean,
+  context?: FileContext,
+  countries: { dataset?: GeoDataset | undefined; refresh?: boolean } = {},
+): DeploymentTable {
   const { family, table: name } = change;
   const label = `${family} ${name}`;
   const owner: TableOwner | undefined = current && tableOwner(current.node, current.listing);
@@ -492,10 +527,11 @@ export function planTable(change: TableChange, current: CurrentTable | undefined
       checkDefinition(change.definition, family, name);
       if (current !== undefined && !managed && !manualOverride) throw new HostError('table-not-editable', unmanaged);
       // Objects left as the editor showed them follow the host's current state.
-      const definition =
+      const refreshed =
         current !== undefined && change.base !== undefined
-          ? refreshUntouched(change.definition, change.base, current.text, family, name)
+          ? refreshUntouched(withoutCountryElements(change.definition), withoutCountryElements(change.base), current.text, family, name)
           : change.definition;
+      const definition = filledCountries(refreshed, current?.text, countries);
       // Tables hopdeck creates or manages keep the marker, so it cannot be lost by accident.
       const after = current === undefined || managed ? withManagedComment(definition) : definition;
       const before = current?.text;
@@ -510,11 +546,11 @@ export function planTable(change: TableChange, current: CurrentTable | undefined
         action: current === undefined ? 'create' : 'replace',
         before,
         after,
-        diff: reviewDiff(shown === undefined ? (before ?? '') : withMarker(shown, managed), after),
+        diff: reviewDiff(withCountryElementsCounted(shown === undefined ? (before ?? '') : withMarker(withCountryElementsOf(shown, before), managed)), withCountryElementsCounted(after)),
         ...(defines.length > 0 && { defines }),
         script: byRule?.script ?? script,
         rollback,
-        ...(byRule !== undefined && { inPlace: { added: byRule.added, removed: byRule.removed, replaced: byRule.replaced } }),
+        ...(byRule !== undefined && { inPlace: { added: byRule.added, removed: byRule.removed, replaced: byRule.replaced, ...(byRule.countrySets !== undefined && { countrySets: byRule.countrySets }) } }),
       };
     }
     case 'delete': {
@@ -525,6 +561,25 @@ export function planTable(change: TableChange, current: CurrentTable | undefined
     case 'elements':
       return planElements(change, current, managed || manualOverride, unmanaged);
   }
+}
+
+/**
+ * A definition whose sets of countries have the networks of the host's sets
+ * of the same name, or with `refresh` none; what the definition itself says
+ * they hold does not count, as hopdeck alone fills them.
+ */
+function knownCountries(definition: string, current: string | undefined, refresh: boolean): string {
+  const declared = withoutCountryElements(definition);
+  return refresh ? declared : withCountryElementsOf(declared, current);
+}
+
+/** The same with the others filled from the countries' data. */
+function filledCountries(definition: string, current: string | undefined, { dataset, refresh }: { dataset?: GeoDataset | undefined; refresh?: boolean }): string {
+  const kept = knownCountries(definition, current, refresh === true);
+  if (dataset === undefined) return kept;
+  const { text, unknown } = fillCountrySets(kept, dataset.countries);
+  if (unknown.length > 0) throw new HostError('invalid-definition', `the ${dataset.source} data has no country ${unknown.join(', ')}`);
+  return text;
 }
 
 /** A shown table as it will be sent: with the marker hopdeck keeps on the tables it manages. */
@@ -554,6 +609,7 @@ function planElements(
   const block = current.listing.blocks.get(blockKey(family, name, setKind, set));
   const parsed = block === undefined ? undefined : parseSetBlock(block);
   if (parsed === undefined) throw new HostError('invalid-definition', `${label} has no ${setKind} ${set}`);
+  if (isCountrySet(set, parsed.declaration)) throw new HostError('table-not-editable', `hopdeck makes the set ${set} of ${label} from the countries its rules name; change the rules instead`);
   if (change.add.length === 0 && change.remove.length === 0) throw new HostError('invalid-definition', 'no elements to add or remove');
   for (const element of [...change.add, ...change.remove]) {
     const problem = elementProblem(element);
@@ -618,12 +674,12 @@ export function checkDefinition(definition: string, family: Family, name: string
 }
 
 /**
- * A listing without what changes on its own: counter values, quota usage and
- * the countdown of expiring elements. What remains differs only if someone
+ * A listing without what changes on its own: counter values, quota usage, the
+ * countdown of expiring elements and the networks of countries. What remains differs only if someone
  * changed the table.
  */
 export function comparable(text: string | undefined): string | undefined {
-  return text
+  return (text === undefined ? undefined : withoutCountryElements(text))
     ?.replace(/packets \d+ bytes \d+/g, 'packets _ bytes _')
     .replace(/ used \d+ \w*bytes/g, ' used _')
     .replace(/ expires [\w.]+/g, '');

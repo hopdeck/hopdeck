@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { renderLimit, type Limit, type RuleAction, type RuleForm, type TcpFlags } from '@hopdeck/core';
+import { countrySetOf, renderLimit, type Limit, type Match, type RuleAction, type RuleForm, type TcpFlags } from '@hopdeck/core';
 
 /** A rule in the columns of the rules grid, as short nft-like text. */
 export interface RuleColumns {
@@ -22,14 +22,19 @@ export interface RuleColumns {
   extra: string;
 }
 
-export function ruleColumns(form: RuleForm): RuleColumns {
+/** Columns of a rule; `countrySets` names the table's sets that hopdeck makes of countries, shown as the countries they hold. */
+export function ruleColumns(form: RuleForm, countrySets?: ReadonlySet<string>): RuleColumns {
   const not = (match: { value: string; negate: boolean } | undefined) => (match === undefined ? '' : `${match.negate ? '!' : ''}${match.value}`);
+  const address = (match: Match | undefined) => {
+    const set = addressCountries(match, countrySets);
+    return set === undefined ? not(match) : `${match!.negate ? '!' : ''}${set.countries.join(', ')} · IP${set.version}`;
+  };
   return {
     action: actionText(form.action),
     actionTone: actionTone(form.action),
     protocol: form.protocol ?? '',
-    source: not(form.srcAddress),
-    destination: not(form.dstAddress),
+    source: address(form.srcAddress),
+    destination: address(form.dstAddress),
     sourcePort: not(form.srcPort),
     destinationPort: not(form.dstPort) || (form.icmpType ?? ''),
     input: not(form.inInterface),
@@ -61,6 +66,12 @@ export function ruleColumns(form: RuleForm): RuleColumns {
       .filter(Boolean)
       .join(', '),
   };
+}
+
+/** The countries an address match names, when it is one of the table's sets of countries. */
+export function addressCountries(match: Match | undefined, countrySets: ReadonlySet<string> | undefined) {
+  const name = match?.value.trim().replace(/^@/, '');
+  return name !== undefined && countrySets?.has(name) === true ? countrySetOf(name) : undefined;
 }
 
 /** "syn !ack", or "syn|ack" when one of them is enough. */

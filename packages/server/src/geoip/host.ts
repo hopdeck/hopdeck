@@ -11,6 +11,7 @@ import {
   parseGeoUpdateStatus,
   type GeoIpConfig,
   type GeoTimerStatus,
+  type GeoUpdatePlace,
   type Platform,
 } from '@hopdeck/core';
 import { HostError } from '../hosts/errors.ts';
@@ -82,12 +83,12 @@ Persistent=true
 WantedBy=timers.target
 `;
 
-/** Installs or updates the timer with the policies' sets; `place` is where the table's file is and the main file that includes it. */
-export async function installGeoTimer(target: GeoHostTarget & { systemd: boolean }, config: GeoIpConfig, place: { file: string; main: string }): Promise<void> {
+/** Installs or updates the timer; `place` is what it refreshes, and the files it writes. */
+export async function installGeoTimer(target: GeoHostTarget & { systemd: boolean }, config: GeoIpConfig, place: GeoUpdatePlace): Promise<void> {
   const status = await geoTimerStatus(target);
   if (status.missing.length > 0) throw new HostError('command-failed', `the GeoIP update needs ${status.missing.join(', ')} on the host`);
   await copyAsRoot(target, GEOIP_UPDATE_SCRIPT, GEOIP_UPDATE_SCRIPT_PATH, '755');
-  await copyAsRoot(target, geoUpdateConf(config, place.file, place.main), GEOIP_UPDATE_CONF_PATH, '600');
+  await copyAsRoot(target, geoUpdateConf(config, place), GEOIP_UPDATE_CONF_PATH, '600');
   // Under SELinux, each file gets the label its place calls for (the script bin_t), whatever it was copied from.
   await runAsRoot(target.access, ['sh', '-c', 'command -v restorecon >/dev/null 2>&1 || exit 0; restorecon "$@"', 'sh', GEOIP_UPDATE_SCRIPT_PATH, GEOIP_UPDATE_CONF_PATH]);
   if (target.systemd) {

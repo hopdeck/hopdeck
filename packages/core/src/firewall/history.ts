@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
+import { withoutCountryElements } from '../geoip/country-sets.ts';
 import type { DeploymentTable, HostErrorCode, TableChange } from '../hosts.ts';
 import { isManaged, tableText } from './changes.ts';
 import { tableKey } from './keys.ts';
@@ -147,9 +148,13 @@ export function sameTables(a: Record<string, string>, b: Record<string, string>)
   return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
 }
 
-/** A table as a version keeps it: counters at zero, without quota use and expiry. */
+/**
+ * A table as a version keeps it, and as a file has it: counters at zero,
+ * without quota use and expiry; the sets of countries' networks declared
+ * only, since hopdeck fills those itself.
+ */
 export function normalizedTable(text: string): string {
-  return text
+  return withoutCountryElements(text)
     .replace(/packets \d+ bytes \d+/g, 'packets 0 bytes 0')
     .replace(/ used \d+ \w*bytes/g, '')
     .replace(/ expires [\w.]+/g, '');

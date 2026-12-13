@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
+import { nftName } from '../firewall/changes.ts';
 import { GEOIP_TABLE, type GeoIpConfig } from './config.ts';
-import { dbipFile, RIR_FILES } from './data.ts';
+import { countrySetOf, type CountrySetPlace } from './country-sets.ts';
+import { dbipFile, RIR_FILES, type GeoSource } from './data.ts';
 
 /**
- * The timer on a host that refreshes its GeoIP table by itself, for hosts
- * that should not wait for the panel: a script hopdeck writes, which fetches
- * the countries' ranges, puts them into the table's sets in one transaction
- * and writes the table's file for boot. POSIX sh and awk, so that busybox
+ * The timer on a host that refreshes its GeoIP table, and the sets of
+ * countries its rules name, by itself, for hosts that should not wait for
+ * the panel: a script hopdeck writes, which fetches the countries' ranges,
+ * puts them into the sets in one transaction and writes their files for boot. POSIX sh and awk, so that busybox
  * (Alpine) and mawk (Debian) run it; every number it prints is below 256.
  */
 
@@ -21,7 +23,8 @@ export const GEOIP_UPDATE_SCRIPT = `#!/bin/sh
 # hopdeck: GeoIP update. hopdeck wrote this file, and rewrites it with its
 # GeoIP policies; see packages/core/src/geoip/host-update.ts in hopdeck.
 # It fetches the countries' ranges, puts them into the sets of the GeoIP
-# table in one transaction, and writes the table's file for boot.
+# table and into those that rules name, in one transaction, and writes the
+# files of both for boot.
 set -u
 # Its settings and where it leaves its status may be given, for tests.
 conf=\${1:-${GEOIP_UPDATE_CONF_PATH}}
@@ -109,50 +112,93 @@ ranges() {
 : > "$tmp/load.nft"
 count=0
 for set in $SETS; do
-	name=$(echo "$set" | cut -d: -f1)
-	family=$(echo "$set" | cut -d: -f2)
-	countries=$(echo "$set" | cut -d: -f3)
-	printf 'flush set inet %s %s\\n' "$TABLE" "$name" >> "$tmp/load.nft"
+	place="$(echo "$set" | cut -d: -f1) $(echo "$set" | cut -d: -f2) $(echo "$set" | cut -d: -f3)"
+	family=$(echo "$set" | cut -d: -f4)
+	countries=$(echo "$set" | cut -d: -f5)
+	# A set a rule named, gone since with the rule, is no reason to leave the others old.
+	nft -t list set $place > /dev/null 2>&1 || continue
+	printf 'flush set %s\\n' "$place" >> "$tmp/load.nft"
 	ranges "$family" "$countries" > "$tmp/elements"
 	if [ -s "$tmp/elements" ]; then
-		printf 'add element inet %s %s {\\n' "$TABLE" "$name" >> "$tmp/load.nft"
+		printf 'add element %s {\\n' "$place" >> "$tmp/load.nft"
 		paste -s -d, "$tmp/elements" >> "$tmp/load.nft"
 		printf '}\\n' >> "$tmp/load.nft"
 	fi
 	count=$((count + $(wc -l < "$tmp/elements")))
 done
+[ -s "$tmp/load.nft" ] || fail "none of the sets to refresh is loaded"
 [ "$count" -gt 0 ] || fail "the data has no ranges for these countries"
 
 # One transaction: the sets are never half filled. On its standard input: started by systemd under
 # SELinux (RHEL), nft runs as iptables_t, which may not open files in /tmp, but may read one handed to it.
 nft -f - < "$tmp/load.nft" 2> "$tmp/err" || fail "nft refused the new ranges: $(head -c 400 "$tmp/err")"
 
-# The table's file for boot, as nft lists the table now; put back if nft then refuses the configuration.
-nft -s list table inet "$TABLE" > "$tmp/table.nft" 2> "$tmp/err" || fail "listing the table failed: $(head -c 400 "$tmp/err")"
-[ -f "$FILE" ] && cp -p "$FILE" "$tmp/old"
-{ cat "$tmp/table.nft" > "$FILE"; } 2> "$tmp/err" || fail "writing $FILE failed: $(head -c 400 "$tmp/err")"
+# Their files for boot, as nft lists them now; put back if nft then refuses the configuration.
+if [ -n "$FILE" ]; then
+	nft -s list table inet "$TABLE" > "$tmp/table.nft" 2> "$tmp/err" || fail "listing the table failed: $(head -c 400 "$tmp/err")"
+	[ -f "$FILE" ] && cp -p "$FILE" "$tmp/old"
+fi
+if [ -n "$SETS_FILE" ]; then
+	# The comment it starts with, then each set as a block of its table.
+	sed -n '/^#/!q;p' "$SETS_FILE" > "$tmp/sets.nft" 2> "$tmp/err" || fail "reading $SETS_FILE failed: $(head -c 400 "$tmp/err")"
+	for set in $SETS; do
+		place="$(echo "$set" | cut -d: -f1) $(echo "$set" | cut -d: -f2) $(echo "$set" | cut -d: -f3)"
+		case "$place" in "inet $TABLE "*) continue ;; esac
+		nft -s list set $place >> "$tmp/sets.nft" 2>/dev/null
+	done
+	cp -p "$SETS_FILE" "$tmp/oldsets"
+fi
+putback() {
+	[ -n "$FILE" ] && [ -f "$tmp/old" ] && cat "$tmp/old" > "$FILE"
+	[ -n "$SETS_FILE" ] && [ -f "$tmp/oldsets" ] && cat "$tmp/oldsets" > "$SETS_FILE"
+	return 0
+}
+if [ -n "$FILE" ]; then
+	{ cat "$tmp/table.nft" > "$FILE"; } 2> "$tmp/err" || { putback; fail "writing $FILE failed: $(head -c 400 "$tmp/err")"; }
+fi
+if [ -n "$SETS_FILE" ]; then
+	{ cat "$tmp/sets.nft" > "$SETS_FILE"; } 2> "$tmp/err" || { putback; fail "writing $SETS_FILE failed: $(head -c 400 "$tmp/err")"; }
+fi
 if ! nft -c -f "$MAIN" 2> "$tmp/err"; then
-	[ -f "$tmp/old" ] && cat "$tmp/old" > "$FILE"
-	fail "nft -c refused $MAIN with the new ranges, so $FILE is back as it was: $(head -c 400 "$tmp/err")"
+	putback
+	fail "nft -c refused $MAIN with the new ranges, so $FILE $SETS_FILE is back as it was: $(head -c 400 "$tmp/err")"
 fi
 status ok "$count ranges"
 `;
 
+/** What the script refreshes and where that is written: GeoIP's table, when the policies make one, and the sets that rules name. */
+export interface GeoUpdatePlace {
+  /** The main configuration. */
+  main: string;
+  /** The file of GeoIP's table. */
+  file?: string;
+  /** The sets of countries that rules name, and the file of their networks. */
+  countrySets?: { file: string; sets: readonly CountrySetPlace[] };
+}
+
 /**
  * The script's settings, shell variables it reads: the source, where the
- * table's file is and which main file includes it, and each set with its
+ * files are and which main file includes them, and each set with its table,
  * family and countries.
  */
-export function geoUpdateConf(config: GeoIpConfig, file: string, main: string): string {
-  const sets = config.policies
-    .filter((policy) => policy.enabled)
-    .flatMap((policy) => [`${policy.id}_v4:ipv4:${policy.countries.join(',')}`, `${policy.id}_v6:ipv6:${policy.countries.join(',')}`]);
+export function geoUpdateConf(config: GeoIpConfig, place: GeoUpdatePlace): string {
+  const { main, file, countrySets } = place;
+  const policies = file === undefined ? [] : config.policies.filter((policy) => policy.enabled);
+  const sets = [
+    ...policies.flatMap((policy) => [`inet:${GEOIP_TABLE}:${policy.id}_v4:ipv4:${policy.countries.join(',')}`, `inet:${GEOIP_TABLE}:${policy.id}_v6:ipv6:${policy.countries.join(',')}`]),
+    ...(countrySets?.sets ?? []).flatMap(({ family, table, name }) => {
+      const set = countrySetOf(name);
+      // Names nft has to quote would not pass the shell's splitting; hopdeck's own never are.
+      return set === undefined || nftName(table) !== table ? [] : [`${family}:${table}:${name}:${set.version === 'v6' ? 'ipv6' : 'ipv4'}:${set.countries.join(',')}`];
+    }),
+  ];
   const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
   return [
     '# Written by hopdeck from its GeoIP policies; read by the GeoIP update.',
     `SOURCE=${config.source}`,
     `TABLE=${GEOIP_TABLE}`,
-    `FILE=${quote(file)}`,
+    `FILE=${quote(file ?? '')}`,
+    `SETS_FILE=${quote(countrySets?.file ?? '')}`,
     `MAIN=${quote(main)}`,
     `RIR_FILES=${quote(RIR_FILES.join(' '))}`,
     `DBIP_URL=${quote(dbipFile('MONTH'))}`,
@@ -175,12 +221,23 @@ export interface GeoTimerStatus {
 export interface GeoHostState {
   config: GeoIpConfig;
   tablePresent: boolean;
+  /** The sets of countries that rules name, with the release each was made from, as far as known. */
+  countrySets?: GeoHostCountrySet[];
   /** The panel's last look at this host's data, in refresh mode panel. */
   auto?: { at: string; result: 'ok' | 'error' | 'skipped'; detail: string; version?: string };
   /** The timer on the host, in refresh mode host. */
   timer?: GeoTimerStatus;
   /** Why the timer could not be set up, or read. */
   timerError?: string;
+}
+
+export interface GeoHostCountrySet extends CountrySetPlace {
+  countries: string[];
+  networks: number;
+  source?: GeoSource;
+  release?: string;
+  /** In a table hopdeck may change: one it manages, or any with Manual override. */
+  editable: boolean;
 }
 
 /** What the script's last run left: when, which release, and how it went. */

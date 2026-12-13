@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { emptyGeoConfig, GEOIP_UPDATE_SCRIPT, geoUpdateConf, newGeoPolicy, parseGeoUpdateStatus, RIR_FILES, type GeoIpConfig } from '@hopdeck/core';
+import { emptyGeoConfig, GEOIP_UPDATE_SCRIPT, geoUpdateConf, newGeoPolicy, parseGeoUpdateStatus, RIR_FILES, type GeoIpConfig, type GeoUpdatePlace } from '@hopdeck/core';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -16,8 +16,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
  */
 describe('the GeoIP update script', () => {
   let dir: string;
-  const run = (config: GeoIpConfig) => {
-    writeFileSync(join(dir, 'update.conf'), geoUpdateConf(config, join(dir, 'geoip.nft'), join(dir, 'main.nft')));
+  const run = (config: GeoIpConfig, place?: GeoUpdatePlace) => {
+    writeFileSync(join(dir, 'update.conf'), geoUpdateConf(config, place ?? { file: join(dir, 'geoip.nft'), main: join(dir, 'main.nft') }));
     // HOPDECK_TEST_SHELL=busybox runs it as Alpine would: busybox's sh, awk, sed, paste and the rest.
     const busybox = process.env['HOPDECK_TEST_SHELL'] === 'busybox';
     const result = spawnSync(busybox ? 'busybox' : 'sh', [...(busybox ? ['sh'] : []), join(dir, 'geoip-update'), join(dir, 'update.conf'), join(dir, 'state')], {
@@ -55,7 +55,7 @@ describe('the GeoIP update script', () => {
     );
     writeFileSync(
       join(dir, 'bin', 'nft'),
-      `#!/bin/sh\ncase "$*" in\n"-f -") cat > "${join(dir, 'loaded.nft')}" ;;\n"-s list table"*) echo "table inet hopdeck_geoip { }" ;;\n"-c -f"*) exit 0 ;;\nesac\n`,
+      `#!/bin/sh\ncase "$*" in\n"-f -") cat > "${join(dir, 'loaded.nft')}" ;;\n"-s list table"*) echo "table inet hopdeck_geoip { }" ;;\n*" list set "*gone*) exit 1 ;;\n"-t list set "*) exit 0 ;;\n"-s list set "*) echo "$4 $5 $6 as nft lists it" ;;\n"-c -f"*) [ ! -e "${join(dir, 'refuse')}" ] ;;\nesac\n`,
     );
     chmodSync(join(dir, 'bin', 'curl'), 0o755);
     chmodSync(join(dir, 'bin', 'nft'), 0o755);
@@ -81,6 +81,39 @@ describe('the GeoIP update script', () => {
     );
     expect(status).toMatchObject({ source: 'rir', version: '2026-12-04', result: 'ok', detail: '3 ranges' });
     expect(readFileSync(join(dir, 'geoip.nft'), 'utf8')).toBe('table inet hopdeck_geoip { }\n');
+  });
+
+  it('refreshes the sets that rules name too, and writes their file, leaving out one gone since', () => {
+    const sets = join(dir, 'sets.nft');
+    writeFileSync(sets, '# Written by hopdeck: networks.\n# More of it.\ntable ip old {\n}\n');
+    const place: GeoUpdatePlace = {
+      main: join(dir, 'main.nft'),
+      countrySets: {
+        file: sets,
+        sets: [
+          { family: 'inet', table: 'filter', name: 'geo_de_pl_v4' },
+          { family: 'ip6', table: 'six', name: 'geo_pl_v6' },
+          { family: 'inet', table: 'gone', name: 'geo_fr_v4' },
+        ],
+      },
+    };
+    // No policies: GeoIP has no table of its own here.
+    const { result, loaded, status } = run({ ...emptyGeoConfig() }, place);
+    expect(result.stderr).toBe('');
+    expect(loaded).toBe(
+      'flush set inet filter geo_de_pl_v4\nadd element inet filter geo_de_pl_v4 {\n2.56.68.0-2.56.71.255,5.1.0.0-5.1.0.255\n}\n' + 'flush set ip6 six geo_pl_v6\nadd element ip6 six geo_pl_v6 {\n2a01:110::/29\n}\n',
+    );
+    expect(status).toMatchObject({ result: 'ok', detail: '3 ranges' });
+    const written = readFileSync(sets, 'utf8');
+    expect(written).toBe('# Written by hopdeck: networks.\n# More of it.\ninet filter geo_de_pl_v4 as nft lists it\nip6 six geo_pl_v6 as nft lists it\n');
+
+    // A configuration nft then refuses: the file is put back.
+    writeFileSync(join(dir, 'refuse'), '');
+    writeFileSync(sets, '# As it was.\n');
+    const refused = run({ ...emptyGeoConfig() }, place);
+    rmSync(join(dir, 'refuse'));
+    expect(refused.status).toMatchObject({ result: 'error', detail: expect.stringContaining('is back as it was') });
+    expect(readFileSync(sets, 'utf8')).toBe('# As it was.\n');
   });
 
   it('refuses a registry file that does not match its sum, and loads nothing', () => {

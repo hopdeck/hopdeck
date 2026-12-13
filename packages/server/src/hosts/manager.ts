@@ -43,6 +43,9 @@ import type {
 } from '@hopdeck/core';
 import {
   blockingPolicies,
+  COUNTRY_SET_COMMENT,
+  countrySetsIn,
+  countrySetsOfRuleset,
   GEOIP_SECTION_PREFIX,
   GEOIP_TABLE,
   geoProblems,
@@ -50,16 +53,21 @@ import {
   geoTable,
   geoUciChanges,
   sameGeoTable,
+  tableText,
+  type CountrySetPlace,
+  type CountrySetRelease,
   type GeoDataset,
+  type GeoHostCountrySet,
   type GeoHostState,
   type GeoTimerStatus,
+  type GeoUpdatePlace,
 } from '@hopdeck/core';
 import { GeoData } from '../geoip/data.ts';
 import { geoTimerStatus, installGeoTimer, readGeoConfig, removeGeoTimer, runGeoTimer, sshClient, writeGeoConfig, type GeoHostTarget } from '../geoip/host.ts';
 import { cpuPercent, liveState, parseUsage, platform, USAGE_COMMAND, type CpuSample, type DhcpHost, type HostUsage, type UciChange, type UciConfig, type UciHistoryDetail, type UciHistoryState, type UciPlanView } from '@hopdeck/core';
 import { HostError } from './errors.ts';
 import { runAsRoot } from './privilege.ts';
-import { Deployments, firewallReadOnly, readTable, type DeployLogEntry, type DeployTarget } from '../firewall/deploy.ts';
+import { Deployments, firewallReadOnly, type DeployLogEntry, type DeployTarget, type PrepareOptions } from '../firewall/deploy.ts';
 import { UciHistory, type UciHistoryTarget } from '../openwrt/uci-history.ts';
 import { automaticIncludes, configHash, dhcpHosts, readConfig, readInclude, UciPlans, type IncludeFile } from '../openwrt/uci-plans.ts';
 import { History, type HistoryTarget } from '../firewall/history.ts';
@@ -69,7 +77,7 @@ import { readPacketLog } from '../firewall/packet-log.ts';
 import { enableForwarding, readNetwork, readRoute } from './network.ts';
 import { collectFacts } from './facts.ts';
 import { HostKeys } from './host-keys.ts';
-import { enableService, fileContext, persistChange, persistenceStatus, planPersist, saveTable, tableLocation, tableSource, type PersistTarget } from '../firewall/persist.ts';
+import { countrySetsLocation, enableService, fileContext, persistChange, persistenceStatus, planPersist, saveTable, tableLocation, tableSource, type PersistTarget } from '../firewall/persist.ts';
 import { LocalExecutor } from './local.ts';
 import { detectPrivilege, runNft, type NftAccess } from './privilege.ts';
 import { isValidDestination, SshExecutor } from './ssh.ts';
@@ -132,6 +140,42 @@ export interface HostManagerOptions {
 /** How old a source's data may be before the panel's hourly look fetches it again. */
 const GEO_MAX_AGE_MS = 20 * 60 * 60_000;
 
+type Release = { source: GeoSource; version: string };
+
+function sameRelease(release: Release | undefined, dataset: GeoDataset): boolean {
+  return release?.source === dataset.source && release.version === dataset.version;
+}
+
+function releaseNow(dataset: Release): Release & { at: string } {
+  return { source: dataset.source, version: dataset.version, at: new Date().toISOString() };
+}
+
+/** What a set of countries was made from, as far as the host's GeoIP settings know. */
+function releaseOf(config: GeoIpConfig, place: CountrySetPlace): CountrySetRelease | undefined {
+  return config.sets?.find((set) => set.family === place.family && set.table === place.table && set.name === place.name);
+}
+
+/** The settings with the releases of the sets of countries in the tables a change touched: those it filled, and those it left. */
+function withReleases(config: GeoIpConfig, view: DeploymentView): GeoIpConfig {
+  const touched = view.tables.filter((table) => table.action !== 'elements');
+  const { sets = [], ...rest } = config;
+  const next = sets.filter((set) => !touched.some((table) => table.family === set.family && table.name === set.table));
+  for (const table of touched) {
+    for (const { name } of countrySetsIn(table.after ?? '')) {
+      const place: CountrySetPlace = { family: table.family, table: table.name, name };
+      const filled = view.countrySets?.sets.some((set) => set.family === place.family && set.table === place.table && set.name === name) === true;
+      const known = filled ? { ...place, ...releaseNow(view.countrySets!) } : releaseOf(config, place);
+      if (known !== undefined) next.push(known);
+    }
+  }
+  return next.length === 0 ? rest : { ...rest, sets: next };
+}
+
+/** A plan that changes no rule and no network: every release since has the same. */
+function nothingChanges(view: DeploymentView): boolean {
+  return view.tables.every((table) => table.script === '');
+}
+
 /** Bad input for a new host: an invalid or duplicate destination, a name too long. */
 export class InvalidHostError extends Error {
   override name = 'InvalidHostError';
@@ -181,6 +225,13 @@ export class HostManager {
       ...(options.rollbackSeconds !== undefined && { seconds: options.rollbackSeconds }),
       log: (entry) => this.#logChange(entry),
       fileContext: async (target, family, name, shown) => (target.kind === 'sandbox' ? undefined : fileContext(this.#persistTarget(entryOf(target.hostId)), family, name, shown)),
+      // Rules that name countries, from the source the host's GeoIP uses.
+      countries: async (target) => {
+        const { source } = await readGeoConfig(this.#geoTarget(entryOf(target.hostId)));
+        return this.#geoData.dataset(source).catch((error: unknown) => {
+          throw new HostError('geoip-fetch-failed', error instanceof Error ? error.message : String(error));
+        });
+      },
       // The sandbox is gone when hopdeck stops: there is no boot to save for.
       planPersist: async (target, inputs) => (target.kind === 'sandbox' ? undefined : planPersist(this.#persistTarget(entryOf(target.hostId)), inputs)),
       afterConfirm: async (view, deployTarget, persist) => {
@@ -319,7 +370,7 @@ export class HostManager {
    * Whatever changed the managed tables since the last version goes into the
    * history first, so the change is recorded against what it really changed.
    */
-  async prepareDeployment(id: string, changes: readonly TableChange[], options: { restoredFrom?: number } = {}): Promise<DeploymentView | undefined> {
+  async prepareDeployment(id: string, changes: readonly TableChange[], options: PrepareOptions = {}): Promise<DeploymentView | undefined> {
     const entry = this.#entries.get(id);
     if (entry === undefined) return undefined;
     const target = this.#target(entry);
@@ -339,18 +390,15 @@ export class HostManager {
         return this.#deployments.apply(id, target);
       case 'confirm': {
         const view = await this.#deployments.confirm(id, target, choices);
-        const geo = this.#geoPending.get(id);
-        if (geo !== undefined && view.state === 'confirmed') {
-          this.#geoPending.delete(id);
-          await writeGeoConfig(this.#geoTarget(entry), geo.config);
-          await this.#syncGeoTimer(entry, geo.config);
-        }
+        if (view.state === 'confirmed') await this.#keepGeo(entry, view);
         return view;
       }
       case 'rollback':
+        this.#geoPending.delete(id);
         return this.#deployments.rollback(id, target);
       case 'discard': {
         const view = this.#deployments.get(id);
+        this.#geoPending.delete(id);
         await this.#deployments.discard(id, target);
         return view;
       }
@@ -496,10 +544,15 @@ export class HostManager {
     if (entry === undefined) return undefined;
     const config = await readGeoConfig(this.#geoTarget(entry));
     // On OpenWrt, the policies are UCI sections of the firewall's, not a table.
-    const present =
-      this.#platform(entry).firewall === 'uci'
-        ? (await readConfig(this.#target(entry), 'firewall', undefined)).sections.some((section) => section.name.startsWith(GEOIP_SECTION_PREFIX))
-        : (await readTable(this.#access(entry), 'inet', GEOIP_TABLE)) !== undefined;
+    const uci = this.#platform(entry).firewall === 'uci';
+    const listing = uci ? '' : await this.#readListing(entry);
+    const present = uci
+      ? (await readConfig(this.#target(entry), 'firewall', undefined)).sections.some((section) => section.name.startsWith(GEOIP_SECTION_PREFIX))
+      : tableText(listing, 'inet', GEOIP_TABLE) !== undefined;
+    const countrySets = countrySetsOfRuleset(listing).map(({ family, table, name, countries, networks, managed }): GeoHostCountrySet => {
+      const release = releaseOf(config, { family, table, name });
+      return { family, table, name, countries, networks, editable: managed || entry.manualOverride, ...(release !== undefined && { source: release.source, release: release.version }) };
+    });
     const auto = this.#geoAuto.get(id);
     const timerError = this.#geoTimerErrors.get(id);
     let timer: GeoTimerStatus | undefined;
@@ -507,6 +560,7 @@ export class HostManager {
     return {
       config,
       tablePresent: present,
+      ...(countrySets.length > 0 && { countrySets }),
       ...(auto !== undefined && { auto }),
       ...(timer !== undefined && { timer }),
       ...(timerError !== undefined && { timerError }),
@@ -546,9 +600,13 @@ export class HostManager {
     };
     try {
       const config = await readGeoConfig(this.#geoTarget(entry));
-      if (config.refresh !== 'panel' || !config.policies.some((policy) => policy.enabled)) return;
+      const enabled = config.policies.some((policy) => policy.enabled);
+      const uci = this.#platform(entry).firewall === 'uci';
+      const sets = uci ? [] : (config.sets ?? []);
+      if (config.refresh !== 'panel' || (!enabled && sets.length === 0)) return;
       const dataset = await this.#geoData.fresh(config.source, now ? 0 : GEO_MAX_AGE_MS);
-      if (config.applied?.source === config.source && config.applied.version === dataset.version) {
+      const tableOld = enabled && !sameRelease(config.applied, dataset);
+      if (!tableOld && sets.every((set) => sameRelease(set, dataset))) {
         if (now) record('ok', 'the table is made from the latest release', dataset.version);
         return;
       }
@@ -557,8 +615,8 @@ export class HostManager {
       if (client !== undefined && blockingPolicies(config, dataset.countries, client.address, client.port).length > 0) {
         return record('error', `the new release would drop hopdeck's own connection from ${client.address}; review it in the tab`, dataset.version);
       }
-      const next = { ...config, applied: { source: config.source, version: dataset.version, at: new Date().toISOString() } };
-      if (this.#platform(entry).firewall === 'uci') {
+      const next: GeoIpConfig = enabled ? { ...config, applied: releaseNow(dataset) } : config;
+      if (uci) {
         const planned = await this.#planGeoUci(entry, next, dataset);
         if (planned === 'saved') return record('ok', `release ${dataset.version} has the same networks`, dataset.version);
         if (planned.state !== 'planned') {
@@ -574,19 +632,27 @@ export class HostManager {
         if (kept?.state !== 'confirmed') return record('error', `not kept: ${kept?.outcome?.detail ?? kept?.state ?? 'unknown'}`, dataset.version);
         return record('ok', `applied release ${dataset.version}`, dataset.version);
       }
-      const definition = geoTable(config, dataset.countries)!;
-      const planned = await this.prepareDeployment(entry.id, [{ kind: 'replace', family: 'inet', table: GEOIP_TABLE, definition }]);
+      const definition = tableOld ? geoTable(config, dataset.countries) : undefined;
+      const changes: TableChange[] = [
+        ...(definition === undefined ? [] : [{ kind: 'replace' as const, family: 'inet' as const, table: GEOIP_TABLE, definition }]),
+        ...(await this.#countryRefresh(entry, config, dataset)),
+      ];
+      if (changes.length === 0) return record('skipped', 'the sets of countries are in tables hopdeck does not manage; adopt them, or switch on Manual override', dataset.version);
+      const planned = await this.prepareDeployment(entry.id, changes, { refreshCountries: true, unrecorded: true });
       if (planned === undefined) return;
+      if (planned.state === 'planned' && nothingChanges(planned)) {
+        await this.deployment(planned.id, 'discard');
+        await writeGeoConfig(this.#geoTarget(entry), withReleases(next, planned));
+        return record('ok', `release ${dataset.version} has the same networks`, dataset.version);
+      }
       const persist = planned.persist;
-      const saving = persist?.tables[0];
+      const saving = persist?.tables.find((table) => table.choice !== undefined || table.problem !== undefined);
       const blocked =
         planned.state !== 'planned'
           ? planned.validation.message
           : persist?.problem !== undefined
             ? persist.problem.detail
-            : saving?.choice !== undefined || saving?.problem !== undefined
-              ? (saving.choice?.detail ?? saving.problem?.detail ?? '')
-              : undefined;
+            : (saving?.choice?.detail ?? saving?.problem?.detail);
       if (blocked !== undefined) {
         if (planned.state === 'planned') await this.deployment(planned.id, 'discard');
         return record('error', `not applied, as it needs a person: ${blocked}`, dataset.version);
@@ -610,12 +676,21 @@ export class HostManager {
     if (entry.kind === 'sandbox') return;
     const target = this.#geoTimerTarget(entry);
     try {
-      const wanted = config.refresh === 'host' && config.policies.some((policy) => policy.enabled);
-      if (!wanted) {
+      const enabled = config.policies.some((policy) => policy.enabled);
+      const sets = config.refresh === 'host' ? await countrySetsLocation(this.#persistTarget(entry)) : undefined;
+      if (config.refresh !== 'host' || (!enabled && sets === undefined)) {
         if ((await geoTimerStatus(target)).installed) await removeGeoTimer(target);
+        if (config.refresh === 'host' && (config.sets ?? []).length > 0) {
+          throw new HostError('persistence-unavailable', 'no file loaded at boot has the sets of countries that rules name, so the timer would have nowhere to write them; save the tables under "After a reboot" first');
+        }
       } else {
-        const place = await tableLocation(this.#persistTarget(entry), 'inet', GEOIP_TABLE);
-        if (place === undefined) throw new HostError('persistence-unavailable', 'no file loaded at boot defines the GeoIP table, so the timer would have nowhere to write it');
+        const table = enabled ? await tableLocation(this.#persistTarget(entry), 'inet', GEOIP_TABLE) : undefined;
+        if (enabled && table === undefined) throw new HostError('persistence-unavailable', 'no file loaded at boot defines the GeoIP table, so the timer would have nowhere to write it');
+        const place: GeoUpdatePlace = {
+          main: (table?.main ?? sets?.main)!,
+          ...(table !== undefined && { file: table.file }),
+          ...(sets !== undefined && { countrySets: { file: sets.file, sets: sets.sets } }),
+        };
         await installGeoTimer(target, config, place);
       }
       this.#geoTimerErrors.delete(entry.id);
@@ -653,26 +728,62 @@ export class HostManager {
       return { uciPlan: planned, ...(lockout !== undefined && { lockout }) };
     }
     const definition = geoTable(config, dataset.countries);
-    const present = (await readTable(this.#access(entry), 'inet', GEOIP_TABLE)) !== undefined;
+    const present = tableText(await this.#readListing(entry), 'inet', GEOIP_TABLE) !== undefined;
     const saved = await readGeoConfig(this.#geoTarget(entry));
-    // Only how it is refreshed changed: the table stays as it is.
-    if (present && sameGeoTable(config, saved)) {
-      const next = { ...config, ...(saved.applied !== undefined && { applied: saved.applied }) };
-      await writeGeoConfig(this.#geoTarget(entry), next);
-      await this.#syncGeoTimer(entry, next);
-      return { saved: true };
-    }
-    if (definition === undefined && !present) {
-      await writeGeoConfig(this.#geoTarget(entry), config);
-      await this.#syncGeoTimer(entry, config);
-      return { saved: true, ...(lockout !== undefined && { lockout }) };
-    }
-    const change: TableChange = definition === undefined ? { kind: 'delete', family: 'inet', table: GEOIP_TABLE } : { kind: 'replace', family: 'inet', table: GEOIP_TABLE, definition };
-    const deployment = await this.prepareDeployment(id, [change]);
+    // With the same policies and release, the table stays as it is: only how it is refreshed changed, if anything.
+    const policiesSame = present && sameGeoTable(config, saved);
+    const tableSame = policiesSame && sameRelease(saved.applied, dataset);
+    const changes: TableChange[] = [];
+    if (!tableSame && definition !== undefined) changes.push({ kind: 'replace', family: 'inet', table: GEOIP_TABLE, definition });
+    else if (present && definition === undefined) changes.push({ kind: 'delete', family: 'inet', table: GEOIP_TABLE });
+    changes.push(...(await this.#countryRefresh(entry, { ...config, ...(saved.sets !== undefined && { sets: saved.sets }) }, dataset)));
+    const applied = definition === undefined ? undefined : tableSame ? saved.applied : releaseNow(dataset);
+    const { applied: _applied, sets: _sets, ...asked } = config;
+    const next: GeoIpConfig = { ...asked, ...(applied !== undefined && { applied }), ...(saved.sets !== undefined && { sets: saved.sets }) };
+    const save = async (kept: GeoIpConfig): Promise<GeoPlan> => {
+      await writeGeoConfig(this.#geoTarget(entry), kept);
+      await this.#syncGeoTimer(entry, kept);
+      return { saved: true, ...(lockout !== undefined && !tableSame && { lockout }) };
+    };
+    if (changes.length === 0) return save(next);
+    const deployment = await this.prepareDeployment(id, changes, { refreshCountries: true, unrecorded: policiesSame || (!present && definition === undefined) });
     if (deployment === undefined) return undefined;
-    const applied = definition === undefined ? {} : { applied: { source: config.source, version: dataset.version, at: new Date().toISOString() } };
-    if (deployment.state === 'planned') this.#geoPending.set(deployment.id, { hostId: id, config: { ...config, ...applied } });
+    if (deployment.state === 'planned' && nothingChanges(deployment)) {
+      await this.deployment(deployment.id, 'discard');
+      return save(withReleases(next, deployment));
+    }
+    if (deployment.state === 'planned') this.#geoPending.set(deployment.id, { hostId: id, config: next });
     return { deployment, ...(lockout !== undefined && { lockout }) };
+  }
+
+  /**
+   * The changes that fill the sets of countries rules name from the data,
+   * for each table with a set made from another release or source; only in
+   * tables hopdeck may change. The rest of those tables stays as it is.
+   */
+  async #countryRefresh(entry: Entry, config: GeoIpConfig, dataset: GeoDataset): Promise<TableChange[]> {
+    const listing = await this.#readListing(entry);
+    const old = countrySetsOfRuleset(listing).filter((set) => (set.managed || entry.manualOverride) && !sameRelease(releaseOf(config, set), dataset));
+    const tables = new Map(old.map(({ family, table }) => [`${family} ${table}`, { family, table }]));
+    return [...tables.values()].map(({ family, table }) => ({ kind: 'replace', family, table, definition: tableText(listing, family, table)! }));
+  }
+
+  /** Once a change is kept: the GeoIP policies it was made of, the releases its sets of countries were made from, and the host's timer, which follows both. */
+  async #keepGeo(entry: Entry, view: DeploymentView): Promise<void> {
+    const pending = this.#geoPending.get(view.id);
+    this.#geoPending.delete(view.id);
+    const sets = view.tables.some((table) => [table.before, table.after].some((text) => text?.includes(COUNTRY_SET_COMMENT) === true));
+    if (pending === undefined && !sets) return;
+    const config = withReleases(pending?.config ?? (await readGeoConfig(this.#geoTarget(entry))), view);
+    await writeGeoConfig(this.#geoTarget(entry), config);
+    if (pending !== undefined || config.refresh === 'host') await this.#syncGeoTimer(entry, config);
+  }
+
+  /** `nft list ruleset`, without handles. */
+  async #readListing(entry: Entry): Promise<string> {
+    const listing = await runNft(this.#access(entry), ['list', 'ruleset']);
+    if (listing.exitCode !== 0) throw new HostError('command-failed', listing.stderr.trim() || `nft exited with code ${listing.exitCode}`);
+    return listing.stdout;
   }
 
   /**

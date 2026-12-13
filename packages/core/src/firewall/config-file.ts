@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mateusz T (Tenir)
 
 import { diffLines } from '../diff.ts';
+import { COUNTRY_SETS_FILE } from '../geoip/country-sets.ts';
 import { normalizedTable } from './history.ts';
 import type { Family } from './nft-json.ts';
 import { elementParts, splitList } from './set-elements.ts';
@@ -194,12 +195,14 @@ export interface TableSite {
  * filter {}`) and `delete`, `destroy` or `flush table` commands only make sure
  * the table starts afresh; a second block with content, an include inside
  * the table, or commands that add to it from outside, as `add rule inet
- * filter input ...`, mean the table is made in several places.
+ * filter input ...`, mean the table is made in several places. hopdeck's own
+ * file of countries' networks, which fills sets the table declares, does not.
  */
 export function findTableInConfig(root: ConfigFile, family: Family, name: string): TableSite {
   const blocks: { file: ConfigFile; statement: NftStatement }[] = [];
   const commands: string[] = [];
   for (const { file, statement } of loadOrder(root)) {
+    if (file.path === COUNTRY_SETS_FILE) continue;
     const table = tableOf(file.text, statement);
     if (table !== undefined) {
       if (table.family === family && table.name === name && statement.block!.body.length > 0) blocks.push({ file, statement });
@@ -370,7 +373,8 @@ export function editTableInFile(text: string, statement: NftStatement, family: F
   // Named objects: sets, maps, counters, ...
   const blocksOf = (table: EditableTable) => new Map(table.parts.flatMap((part) => (part.kind === 'block' ? [[`${part.block.kind} ${part.block.name}`, part.block.lines]] : [])));
   const [oldBlocks, newBlocks] = [blocksOf(before), blocksOf(next)];
-  let lastBlock = file.blocks.at(-1)?.statement;
+  // New ones go after the last there is, or else after the table's comment and flags.
+  const lastBlock = file.blocks.at(-1)?.statement ?? file.others.filter((other) => has.includes(norm(other.text))).at(-1);
   for (const [key, lines] of newBlocks) {
     const old = oldBlocks.get(key);
     const there = file.blocks.find((block) => block.key === key);

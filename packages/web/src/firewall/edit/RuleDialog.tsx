@@ -2,8 +2,14 @@
 // Copyright (C) 2026 Mateusz T (Tenir)
 
 import {
+  countrySetName,
+  countrySetOf,
   emptyRule,
+  isCountrySet,
+  MAX_SET_COUNTRIES,
+  otherVersionRule,
   renderRule,
+  ruleCountries,
   TCP_FLAGS,
   type Family,
   type InterfaceMatch,
@@ -13,11 +19,16 @@ import {
   type RuleAction,
   type RuleForm,
   type TcpFlags,
+  withIpVersion,
 } from '@hopdeck/core';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Clamp } from '../../components/Clamp.tsx';
+import { ErrorCallout } from '../../components/ErrorCallout.tsx';
+import { RefreshIcon } from '../../components/icons.tsx';
 import { Segmented } from '../../components/Segmented.tsx';
 import { Tabs } from '../../components/Tabs.tsx';
+import { CountryChips, CountryList } from '../../geoip/CountryPicker.tsx';
+import { useGeoData, type GeoDataState } from '../../geoip/use-geo-data.ts';
 import { useI18n } from '../../i18n/I18nProvider.tsx';
 import type { MessageKey } from '../../i18n/locales.ts';
 import { NftCode } from '../ruleset/NftCode.tsx';
@@ -34,8 +45,11 @@ export interface SetInfo {
 }
 
 interface RuleDialogProps {
+  hostId: string;
   /** undefined: closed; 'new': a new rule; otherwise the rule being edited. */
   rule: RuleEdit | 'new' | undefined;
+  /** The chain has the same rule for the other IP version; see otherVersionRule(). */
+  hasTwin?: boolean;
   family: Family;
   chain: string;
   /** Other chains of the table, for jump and goto. */
@@ -45,7 +59,8 @@ interface RuleDialogProps {
   sets: readonly SetInfo[];
   /** Variables of the table's file, which fields and the text may use as $NAME. */
   variables?: readonly { name: string; value: string }[];
-  onSave(rule: RuleEdit): void;
+  /** `twin`: the same rule for the other IP version, to add, or to change with it. */
+  onSave(rule: RuleEdit, twin?: RuleEdit): void;
   onClose(): void;
 }
 
@@ -114,12 +129,15 @@ function tidy(form: RuleForm): RuleForm {
 }
 
 /** Edits one rule: tabs of fields and a live preview of the nft line. */
-export function RuleDialog({ rule, family, chain, chains, counters, sets, variables = [], onSave, onClose }: RuleDialogProps) {
+export function RuleDialog({ hostId, rule, hasTwin = false, family, chain, chains, counters, sets, variables = [], onSave, onClose }: RuleDialogProps) {
   const { t } = useI18n();
+  const geo = useGeoData(hostId);
   const dialog = useRef<HTMLDialogElement>(null);
   const [form, setForm] = useState<RuleForm>(emptyRule);
   const [text, setText] = useState<string | undefined>();
   const [tab, setTab] = useState('general');
+  // Whether the twin for the other IP version comes along, once the user says.
+  const [wantsTwin, setWantsTwin] = useState<boolean>();
   // Each opening starts the fields afresh, including their local state.
   const [opening, setOpening] = useState(0);
 
@@ -129,6 +147,7 @@ export function RuleDialog({ rule, family, chain, chains, counters, sets, variab
     if (rule !== undefined && !element.open) {
       setOpening((count) => count + 1);
       setTab('general');
+      setWantsTwin(undefined);
       if (rule === 'new') {
         setForm(emptyRule());
         setText(undefined);
@@ -153,11 +172,35 @@ export function RuleDialog({ rule, family, chain, chains, counters, sets, variab
   const verdictMaps = sets.filter((set) => set.kind === 'map' && set.declaration.some((line) => /^type .* : verdict$/.test(line))).map((set) => `@${set.name}`);
   const dynamicSets = sets.filter((set) => set.kind === 'set' && set.declaration.some((line) => /^flags .*\bdynamic\b/.test(line))).map((set) => set.name);
   const rendered = renderRule(tidy(form), family);
+  const version = (form.ipVersion ?? (family === 'ip6' ? 'ip6' : 'ip')) === 'ip6' ? ('v6' as const) : ('v4' as const);
+  const twin = text === undefined ? otherVersionRule(tidy(form), family) : undefined;
+  // A rule that gets its countries here needs the twin to cover both versions; one that had them without a twin was left so.
+  const hadCountries = rule !== undefined && rule !== 'new' && 'form' in rule && Object.keys(ruleCountries(rule.form)).length > 0;
+  const withTwin = twin !== undefined && (wantsTwin ?? (hasTwin || !hadCountries));
+  const twinText = withTwin ? renderRule(twin, family) : undefined;
+  // A set that has such a name but is the user's own is an address like any other.
+  const countriesOf = (match: Match | undefined) => {
+    const set = match === undefined ? undefined : countrySetOf(match.value);
+    const own = set !== undefined && sets.some(({ name, declaration }) => `@${name}` === match!.value.trim() && !isCountrySet(name, declaration));
+    return own ? undefined : set?.countries;
+  };
+  const address = (field: 'srcAddress' | 'dstAddress', placeholder: string) => (
+    <AddressField
+      label={t(`rule.${field}`)}
+      match={form[field]}
+      countries={countriesOf(form[field])}
+      version={version}
+      placeholder={placeholder}
+      geo={geo}
+      onChange={(match) => update({ [field]: match })}
+    />
+  );
   const found = text === undefined ? problems(form) : text.trim() === '' || text.includes('\n') ? (['rule.problem.text'] as MessageKey[]) : [];
 
   function save() {
     if (found.length > 0) return;
-    onSave(text === undefined ? { form: tidy(form), text: rendered } : { text: text.trim() });
+    if (text !== undefined) onSave({ text: text.trim() });
+    else onSave({ form: tidy(form), text: rendered }, withTwin ? { form: twin, text: twinText! } : undefined);
   }
 
   const general = (
@@ -166,16 +209,25 @@ export function RuleDialog({ rule, family, chain, chains, counters, sets, variab
       <Field label={t('rule.protocol')} group>
         <Choice label={t('rule.protocol')} value={form.protocol} options={protocols} empty={t('rule.any')} onChange={(protocol) => update({ protocol })} />
       </Field>
-      {family === 'inet' && (
+      {family !== 'ip' && family !== 'ip6' && family !== 'arp' && (
         <Field label={t('rule.ipVersion')}>
-          <select className="select" value={form.ipVersion ?? 'ip'} onChange={(event) => update({ ipVersion: event.target.value as 'ip' | 'ip6' })}>
+          <select className="select" value={form.ipVersion ?? 'ip'} onChange={(event) => setForm((current) => withIpVersion(current, event.target.value as 'ip' | 'ip6'))}>
             <option value="ip">IPv4</option>
             <option value="ip6">IPv6</option>
           </select>
         </Field>
       )}
-      <MatchField label={t('rule.srcAddress')} match={form.srcAddress} placeholder="10.0.0.0/24, 192.168.1.10" onChange={(srcAddress) => update({ srcAddress })} />
-      <MatchField label={t('rule.dstAddress')} match={form.dstAddress} placeholder="192.168.1.10" onChange={(dstAddress) => update({ dstAddress })} />
+      {address('srcAddress', '10.0.0.0/24, 192.168.1.10')}
+      {address('dstAddress', '192.168.1.10')}
+      {twin !== undefined && (
+        <Field label={t('rule.twin')} group>
+          <label className={styles.option}>
+            <input type="checkbox" checked={withTwin} onChange={(event) => setWantsTwin(event.target.checked)} />
+            {t(hasTwin ? 'rule.twin.change' : 'rule.twin.add', { version: version === 'v4' ? 'IPv6' : 'IPv4' })}
+          </label>
+          <span className={styles.note}>{t('rule.twin.hint')}</span>
+        </Field>
+      )}
       <MatchField label={t('rule.srcPort')} match={form.srcPort} placeholder="1024-65535" onChange={(match) => setPort('srcPort', match)} />
       <MatchField label={t('rule.dstPort')} match={form.dstPort} placeholder="80, 443" onChange={(match) => setPort('dstPort', match)} />
       <InterfaceField label={t('rule.inInterface')} match={form.inInterface} onChange={(inInterface) => update({ inInterface })} />
@@ -491,7 +543,7 @@ export function RuleDialog({ rule, family, chain, chains, counters, sets, variab
         <div className={styles.preview}>
           <span className={styles.previewLabel}>{t('rule.preview')}</span>
           <Clamp>
-            <NftCode text={text ?? rendered} className={styles.previewCode} />
+            <NftCode text={text ?? (twinText === undefined ? rendered : `${rendered}\n${twinText}`)} className={styles.previewCode} />
           </Clamp>
         </div>
         {found.length > 0 && (
@@ -656,7 +708,7 @@ function TcpFlagsField({ flags, onChange }: { flags: TcpFlags | undefined; onCha
   );
 }
 
-function MatchField({ label, match, placeholder, onChange }: { label: string; match: Match | undefined; placeholder: string; onChange(match: Match | undefined): void }) {
+function MatchField({ label, match, placeholder, onChange, children }: { label: string; match: Match | undefined; placeholder: string; onChange(match: Match | undefined): void; children?: ReactNode }) {
   const { t } = useI18n();
   return (
     <Field label={label} group>
@@ -668,7 +720,128 @@ function MatchField({ label, match, placeholder, onChange }: { label: string; ma
         </label>
         <ListInput value={match?.value ?? ''} placeholder={placeholder} label={label}
           onChange={(value) => onChange(value.trim() === '' ? undefined : { negate: match?.negate ?? false, value })} />
+        {children}
       </span>
+    </Field>
+  );
+}
+
+interface AddressFieldProps {
+  label: string;
+  match: Match | undefined;
+  /** The countries the match names, when it names a set of them. */
+  countries: readonly string[] | undefined;
+  /** The IP version the rule matches. */
+  version: 'v4' | 'v6';
+  placeholder: string;
+  geo: GeoDataState;
+  onChange(match: Match | undefined): void;
+}
+
+/** Addresses as text, or countries picked from a list: a set hopdeck makes, fills and refreshes. */
+function AddressField({ label, match, countries, version, placeholder, geo, onChange }: AddressFieldProps) {
+  const { t } = useI18n();
+  const [picking, setPicking] = useState(false);
+  const [negate, setNegate] = useState(match?.negate ?? false);
+  // What each side had when the other took its place, to come back to.
+  const typed = useRef<Match>(undefined);
+  const picked = useRef<readonly string[]>([]);
+  const chosen = countries ?? [];
+  const byCountry = countries !== undefined || picking;
+
+  const pick = () => {
+    setPicking(true);
+    geo.read();
+  };
+  const choose = (next: readonly string[], not = negate) => onChange(next.length === 0 ? undefined : { negate: not, value: `@${countrySetName(next, version)}` });
+  const switchTo = (what: 'addresses' | 'countries') => {
+    if ((what === 'countries') === byCountry) return;
+    if (what === 'addresses') {
+      picked.current = chosen;
+      setPicking(false);
+      onChange(typed.current);
+      return;
+    }
+    typed.current = match;
+    const not = match?.negate ?? negate;
+    setNegate(not);
+    choose(picked.current, not);
+    pick();
+  };
+  // In the same place either way: as easy to go back as to go there.
+  const kind = (
+    <Segmented
+      label={t('rule.matchBy', { field: label })}
+      value={byCountry ? 'countries' : 'addresses'}
+      onChange={switchTo}
+      options={[
+        { value: 'addresses', label: t('rule.addresses') },
+        { value: 'countries', label: t('rule.countries'), title: t('rule.countries.title') },
+      ]}
+    />
+  );
+
+  if (!byCountry) {
+    return (
+      <MatchField label={label} match={match} placeholder={placeholder} onChange={onChange}>
+        {kind}
+      </MatchField>
+    );
+  }
+  return (
+    <Field label={label} group>
+      <span className={styles.inline}>
+        <label className={styles.check} title={t('rule.negateTitle')}>
+          <input type="checkbox" checked={match?.negate ?? negate}
+            onChange={(event) => {
+              setNegate(event.target.checked);
+              if (match !== undefined) onChange({ ...match, negate: event.target.checked });
+            }} />
+          !
+        </label>
+        <span className={styles.countries}>
+          {(match?.negate ?? negate) && <span className={styles.note}>{t('rule.countries.except')}</span>}
+          <CountryChips
+            chosen={chosen}
+            onChange={(next) => {
+              // With the last one gone, the list to choose from shows again.
+              if (next.length === 0 && !picking) pick();
+              choose(next, match?.negate);
+            }}
+          />
+        </span>
+        {!picking && (
+          <button type="button" className="btn btn-sm" onClick={pick}>
+            {t('rule.countries.choose')}
+          </button>
+        )}
+        {kind}
+      </span>
+      {picking && (
+        <span className={styles.countryPicker}>
+          {geo.countries !== undefined ? (
+            <CountryList countries={geo.countries} chosen={chosen} max={MAX_SET_COUNTRIES} onChange={(next) => choose(next, match?.negate)} />
+          ) : geo.busy === 'read' ? (
+            <span className={styles.note} role="status">
+              <span className="spinner" aria-hidden="true" /> {t('rule.countries.reading')}
+            </span>
+          ) : (
+            geo.source !== undefined && (
+              <span className={styles.inline}>
+                <span className={styles.note}>{t('rule.countries.noData', { source: t(`geoip.source.${geo.source}`) })}</span>
+                <button type="button" className="btn btn-sm" disabled={geo.busy !== undefined} onClick={geo.fetch}>
+                  {geo.busy === 'fetch' ? <span className="spinner" aria-hidden="true" /> : <RefreshIcon />}
+                  {t('geoip.fetch')}
+                </button>
+              </span>
+            )
+          )}
+          {geo.busy === 'fetch' && <span className={styles.note} role="status">{t('geoip.fetching')}</span>}
+          {geo.error !== undefined && <ErrorCallout error={geo.error} />}
+        </span>
+      )}
+      {(match?.negate ?? negate) && <span className={styles.note}>{t('rule.countries.local')}</span>}
+      <span className={styles.note}>{t('rule.countries.hint')}</span>
     </Field>
   );
 }

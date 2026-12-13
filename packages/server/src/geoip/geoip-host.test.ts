@@ -50,7 +50,8 @@ describe.skipIf(testHost?.platform !== 'linux')('GeoIP on the test host', { time
   });
   const sh = async (script: string, ...args: string[]) => (await root.executor.exec(['sh', '-c', script, 'sh', ...args])).stdout;
   const reload = async () => {
-    const done = await root.executor.exec(systemd ? ['systemctl', 'restart', 'nftables.service'] : ['rc-service', 'nftables', 'restart']);
+    // systemd refuses a unit restarted more than five times in ten seconds, as these tests do.
+    const done = await root.executor.exec(systemd ? ['sh', '-c', 'systemctl reset-failed nftables.service; systemctl restart nftables.service'] : ['rc-service', 'nftables', 'restart']);
     if (done.exitCode !== 0) throw new Error(`the firewall service did not start: ${done.stderr}`);
   };
   const keep = async (changes: Parameters<Deployments['prepare']>[1]) => {

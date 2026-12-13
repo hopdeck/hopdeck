@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import { dropLogPrefix, dropLogRule, parseSetBlock, renderRule, type Family } from '@hopdeck/core';
+import { countrySetOf, dropLogPrefix, dropLogRule, otherVersionRule, parseSetBlock, renderRule, type Family } from '@hopdeck/core';
 import { useEffect, useState, type ReactNode } from 'react';
 import { ArrowDownIcon, ArrowUpIcon, CopyIcon, EditIcon, PlusIcon, TrashIcon } from '../../components/icons.tsx';
+import { countryName } from '../../geoip/countries.ts';
 import { useI18n } from '../../i18n/I18nProvider.tsx';
 import styles from './Editor.module.css';
 import { ChainDialog } from './ChainDialog.tsx';
 import { SetDialog } from './SetDialog.tsx';
 import { RuleDialog, type RuleEdit } from './RuleDialog.tsx';
 import { RuleGrid } from './RuleGrid.tsx';
-import { addedChain, newRowKey, type ChainState, type RuleRow, type SetState } from './table-model.ts';
+import { addedChain, newRowKey, ofCountries, type ChainState, type RuleRow, type SetState } from './table-model.ts';
 
 interface VisualEditorProps {
+  hostId: string;
   family: Family;
   /** The table's name, for the prefix of the rule that logs what a chain drops. */
   table: string;
@@ -30,8 +32,8 @@ interface VisualEditorProps {
 }
 
 /** The rules of each chain as a grid, MikroTik style. */
-export function VisualEditor({ family, table, chains, sets, counters, counterOf, errorRows, onChange, onSetsChange, variables = [] }: VisualEditorProps) {
-  const { t } = useI18n();
+export function VisualEditor({ hostId, family, table, chains, sets, counters, counterOf, errorRows, onChange, onSetsChange, variables = [] }: VisualEditorProps) {
+  const { t, locale } = useI18n();
   const [editing, setEditing] = useState<{ chain: number; row: number | 'new' } | undefined>();
   const [addingChain, setAddingChain] = useState(false);
   const [addingSet, setAddingSet] = useState(false);
@@ -55,6 +57,7 @@ export function VisualEditor({ family, table, chains, sets, counters, counterOf,
     const parsed = parseSetBlock(lines.map((line) => line.replace(/^\t/, '')).join('\n'));
     return [{ kind: kind as 'set' | 'map', name, declaration: parsed?.declaration ?? [] }];
   });
+  const countrySets = new Set(sets.filter(ofCountries).map((state) => state.block.name));
   // jump and goto lead to regular chains only.
   const targets = chains.filter((state) => state.base === undefined).map((state) => state.chain.name);
 
@@ -78,19 +81,36 @@ export function VisualEditor({ family, table, chains, sets, counters, counterOf,
     setRows(index, rows);
   };
 
-  function save(rule: RuleEdit) {
+  /** Where the chain has the edited rule for the other IP version; -1 when it has not. */
+  const twinAt = (() => {
+    if (editing === undefined || editing.row === 'new') return -1;
+    const { rows } = chains[editing.chain]!;
+    const form = rows[editing.row]?.form;
+    const twin = form === undefined ? undefined : otherVersionRule(form, family);
+    if (twin === undefined) return -1;
+    const text = renderRule(twin, family);
+    return rows.findIndex((row) => row.form !== undefined && renderRule(row.form, family) === text);
+  })();
+
+  function save(rule: RuleEdit, twin?: RuleEdit) {
     if (editing === undefined) return;
     const rows = [...chains[editing.chain]!.rows];
-    const form = 'form' in rule ? rule.form : undefined;
+    const formOf = (edit: RuleEdit) => ('form' in edit ? edit.form : undefined);
+    const added = (edit: RuleEdit): RuleRow => ({ key: newRowKey(), handle: undefined, text: edit.text, form: formOf(edit), status: 'new' });
+    const change = (at: number, edit: RuleEdit) => {
+      const row = rows[at]!;
+      const form = formOf(edit);
+      if (row.text === edit.text && (row.form === undefined) === (form === undefined)) return;
+      rows[at] = { ...row, text: edit.text, form, status: row.status === 'new' ? 'new' : 'edited' };
+    };
     if (editing.row === 'new') {
-      const key = newRowKey();
-      rows.push({ key, handle: undefined, text: rule.text, form, status: 'new' });
-      setReveal(key);
+      const fresh = [rule, ...(twin === undefined ? [] : [twin])].map(added);
+      rows.push(...fresh);
+      setReveal(fresh.at(-1)!.key);
     } else {
-      const row = rows[editing.row]!;
-      if (row.text !== rule.text || row.form === undefined !== (form === undefined)) {
-        rows[editing.row] = { ...row, text: rule.text, form, status: row.status === 'new' ? 'new' : 'edited' };
-      }
+      change(editing.row, rule);
+      if (twin !== undefined && twinAt !== -1) change(twinAt, twin);
+      else if (twin !== undefined) rows.splice(editing.row + 1, 0, added(twin));
     }
     setRows(editing.chain, rows);
     setEditing(undefined);
@@ -116,6 +136,22 @@ export function VisualEditor({ family, table, chains, sets, counters, counterOf,
             {sets.map((state) => {
               const parsed = parseSetBlock(state.block.lines.map((line) => line.replace(/^\t/, '')).join('\n'));
               const key = `${state.block.kind} ${state.block.name}`;
+              const countries = ofCountries(state) ? countrySetOf(state.block.name) : undefined;
+              if (countries !== undefined) {
+                return (
+                  <li key={key} className={styles.setRow}>
+                    <span className={styles.tag}>GeoIP</span>
+                    <span className={`${styles.chainName} mono`}>{state.block.name}</span>
+                    <span className={styles.regular}>
+                      {[
+                        countries.countries.map((cc) => countryName(locale, cc)).join(', '),
+                        state.networks === undefined ? t('editor.countrySetNew') : t('geoip.networks', { count: state.networks, formatted: new Intl.NumberFormat(locale).format(state.networks) }),
+                      ].join(' · ')}
+                    </span>
+                    {state.isNew && <span className={styles.newBadge}>{t('editor.newChain')}</span>}
+                  </li>
+                );
+              }
               return (
                 <li key={key} className={styles.setRow}>
                   <span className={styles.tag}>{state.block.kind}</span>
@@ -139,7 +175,10 @@ export function VisualEditor({ family, table, chains, sets, counters, counterOf,
             })}
           </ul>
         )}
-        <p className={`${styles.note} ${styles.setsNote}`}>{t('editor.setsNote')}</p>
+        <p className={`${styles.note} ${styles.setsNote}`}>
+          {t('editor.setsNote')}
+          {countrySets.size > 0 && ` ${t('editor.countrySetsNote')}`}
+        </p>
       </section>
 
       {chains.map((state, chainIndex) => (
@@ -192,6 +231,7 @@ export function VisualEditor({ family, table, chains, sets, counters, counterOf,
             <p className={styles.empty}>{t(state.policy !== undefined ? 'chain.noRulesBase' : 'chain.noRulesRegular')}</p>
           ) : (
             <RuleGrid
+              countrySets={countrySets}
               rows={state.rows.map((row) => ({
                 key: row.key,
                 text: row.text,
@@ -200,6 +240,7 @@ export function VisualEditor({ family, table, chains, sets, counters, counterOf,
                 error: errorRows.has(row.key),
                 counter: row.handle !== undefined && row.status === 'same' ? counterOf(row.handle) : undefined,
               }))}
+              onMove={(from, to) => move(chainIndex, from, to)}
               onOpen={(row) => setEditing({ chain: chainIndex, row })}
               actions={(index) => (
                 <span className={styles.rowButtons}>
@@ -269,6 +310,8 @@ export function VisualEditor({ family, table, chains, sets, counters, counterOf,
       />
 
       <RuleDialog
+        hostId={hostId}
+        hasTwin={twinAt !== -1}
         rule={editingRow === undefined ? undefined : editingRow === 'new' ? 'new' : editingRow.form !== undefined ? { form: editingRow.form, text: editingRow.text } : { text: editingRow.text }}
         family={family}
         chain={editing === undefined ? '' : names[editing.chain]!}

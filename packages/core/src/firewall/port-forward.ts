@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Mateusz T (Tenir)
 
 import type { TableChange } from '../hosts.ts';
+import { withoutCountryElements } from '../geoip/country-sets.ts';
 import { isManaged } from './changes.ts';
 import type { Family, Json, NftChain } from './nft-json.ts';
 import type { Ruleset, TableNode } from './ruleset.ts';
@@ -396,11 +397,13 @@ export function planPortForward(
   options: { replacing?: string; natTable?: NatTable } = {},
 ): ForwardPlan {
   const tables = new Map<string, { table: EditableTable; base: string | undefined; changed: boolean }>();
+  // The networks of countries, thousands of them, stay on the host: its deployment keeps those of sets it has.
+  const declared = withoutCountryElements(listing);
   const edit = (family: Family, name: string, create = false) => {
     const key = `${family} ${name}`;
     let entry = tables.get(key);
     if (entry === undefined) {
-      const existing = create ? undefined : editableTable(listing, family, name);
+      const existing = create ? undefined : editableTable(declared, family, name);
       const table = existing ?? newTable(family, name);
       entry = { table, base: existing === undefined ? undefined : renderTable(table), changed: false };
       tables.set(key, entry);

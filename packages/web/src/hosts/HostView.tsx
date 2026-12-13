@@ -367,6 +367,7 @@ export function HostView({ host, connecting, onConnect, onRemove, onUnlock, onUp
                       <>
                       {fileSource?.error !== undefined && <ErrorCallout error={fileSource.error} />}
                       <TableEditor
+                        hostId={host.id}
                         key={`${editing.family} ${editing.table}`}
                         family={editing.family}
                         name={editing.table}

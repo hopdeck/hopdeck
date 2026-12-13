@@ -6,6 +6,8 @@
 import type { DiffLine } from './diff.ts';
 import type { Family } from './firewall/nft-json.ts';
 import type { TraceFilter } from './firewall/trace.ts';
+import type { CountrySetPlace } from './geoip/country-sets.ts';
+import type { GeoSource } from './geoip/data.ts';
 import type { PlatformId } from './platform.ts';
 
 export type HostKind = 'local' | 'ssh' | 'sandbox';
@@ -44,6 +46,7 @@ export type HostErrorCode =
   | 'login-password-rejected'
   | 'password-login-disabled'
   | 'key-exists'
+  | 'geoip-fetch-failed'
   | 'uci-failed'
   | 'uci-apply-pending';
 
@@ -225,7 +228,7 @@ export interface DeploymentTable {
    * keep their handles, counters and limit state. The rollback still puts the
    * whole table back. Absent when the table is replaced whole.
    */
-  inPlace?: { added: number; removed: number; replaced: number };
+  inPlace?: { added: number; removed: number; replaced: number; countrySets?: number };
 }
 
 export interface DeploymentView {
@@ -251,6 +254,8 @@ export interface DeploymentView {
   /** Why a change failed or was rolled back, with the raw message. */
   outcome?: { reason: 'nft-error' | 'fresh-connection-failed' | 'timeout' | 'user'; detail: string };
   manualOverride: boolean;
+  /** The sets of countries the change fills from the countries' data, and the release it took. */
+  countrySets?: { source: GeoSource; version: string; sets: CountrySetPlace[] };
   /** The history version this change puts back. */
   restoredFrom?: number;
   /** How the change will be saved for boot once it is kept; shown before applying. */
@@ -270,6 +275,8 @@ export interface PersistPlan {
   /** The file loaded at boot, e.g. /etc/nftables.conf; undefined when none was found. */
   mainConfig: string | undefined;
   tables: PersistPlanTable[];
+  /** The file of the networks of the countries that rules name, when the change writes or removes it; the main configuration may get (or lose) its include. */
+  countrySets?: { file: string; how: 'write' | 'remove'; include?: { file: string; diff: DiffLine[] } };
   /** Why nothing can be saved on this host. */
   problem?: { code: HostErrorCode; detail: string };
 }

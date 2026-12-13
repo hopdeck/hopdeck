@@ -49,4 +49,10 @@ describe('ruleColumns', () => {
       extra: 'notrack',
     });
   });
+
+  it('shows the countries of a set hopdeck makes of them, and any other set by its name', () => {
+    const form = { ...emptyRule(), srcAddress: { value: '@geo_de_pl_v4', negate: true }, dstAddress: { value: '@geo_fr_v4', negate: false } };
+    expect(ruleColumns(form, new Set(['geo_de_pl_v4']))).toMatchObject({ source: '!DE, PL · IPv4', destination: '@geo_fr_v4' });
+    expect(ruleColumns(form).source).toBe('!@geo_de_pl_v4');
+  });
 });

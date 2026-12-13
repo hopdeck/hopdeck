@@ -4,6 +4,10 @@
 import {
   appendTable,
   CHECK_TABLE_PREFIX,
+  COUNTRY_SETS_FILE,
+  countrySetsFile,
+  countrySetsIn,
+  countrySetsInFile,
   definesBefore,
   diffLines,
   reviewDiff,
@@ -33,6 +37,7 @@ import {
   tableText,
   withTableComments,
   type ConfigFile,
+  type CountrySetPlace,
   type DeploymentTable,
   type Executor,
   type Family,
@@ -232,6 +237,13 @@ export async function tableLocation(target: PersistTarget, family: Family, name:
   return site.file === undefined || site.problem !== undefined ? undefined : { file: site.file.path, main: located.config.main };
 }
 
+/** The file of the networks of the sets of countries, the main file that includes it, and the sets; undefined where the configuration has none. */
+export async function countrySetsLocation(target: PersistTarget): Promise<{ file: string; main: string; sets: CountrySetPlace[] } | undefined> {
+  const { config } = await bootConfig(target);
+  const file = config?.files.get(COUNTRY_SETS_FILE);
+  return config === undefined || file === undefined ? undefined : { file: file.path, main: config.main, sets: countrySetsInFile(file.text) };
+}
+
 /**
  * What loading a definition with variables needs: the defines before the
  * table in its file. With `shown`, the table as the editor showed it, also
@@ -281,7 +293,7 @@ export async function planPersist(target: PersistTarget, inputs: readonly Persis
   const json = await liveJson(target.access);
   for (const { table } of inputs) basis.shapes.set(tableKey(table.family, table.name), tableShape(json, table.family, table.name));
   const work = await planTables(target, config, inputs, basis, {}, 'preview');
-  return { plan: { mainConfig: config.main, tables: work.tables }, basis };
+  return { plan: { mainConfig: config.main, tables: work.tables, ...(work.countrySets !== undefined && { countrySets: work.countrySets }) }, basis };
 }
 
 /**
@@ -295,7 +307,8 @@ export async function persistChange(target: PersistTarget, inputs: readonly Pers
     const located = await bootConfig(target);
     if (located.config === undefined) return { ...result, ...(located.problem !== undefined && { problem: located.problem }) };
     const config = located.config;
-    const changed = [...basis.files].filter(([path, text]) => config.files.get(path)?.text !== text).map(([path]) => path);
+    // hopdeck's file of countries' networks is written anew whatever it was; a timer on the host may have.
+    const changed = [...basis.files].filter(([path, text]) => path !== COUNTRY_SETS_FILE && config.files.get(path)?.text !== text).map(([path]) => path);
     if (changed.length > 0) {
       return { ...result, problem: { code: 'persistence-unavailable', detail: `${changed.join(', ')} changed since the change was reviewed, so hopdeck wrote nothing; save the tables from "After a reboot"` } };
     }
@@ -342,6 +355,7 @@ export async function saveTable(target: PersistTarget, family: Family, name: str
     const placed = place(config, family, name, normalizedTable(text), texts);
     if (placed.problem !== undefined) return { ...result, problem: { code: 'persistence-unavailable', detail: placed.problem } };
   }
+  planCountrySets(config, texts, [listing]);
   return { ...result, ...(await writeFiles(target, config, texts)) };
 }
 
@@ -349,6 +363,7 @@ interface TablesWork {
   tables: PersistPlanTable[];
   /** Each file's new text; undefined to remove the file. */
   texts: Map<string, string | undefined>;
+  countrySets?: NonNullable<PersistPlan['countrySets']>;
 }
 
 /** Plans (and, to write, computes) what each table does to the files. */
@@ -369,14 +384,16 @@ async function planTables(target: PersistTarget, config: BootConfig, inputs: rea
       entry.notManaged = true;
       continue;
     }
-    if (site.problem !== undefined) {
-      entry.problem = { code: 'persistence-unavailable', detail: site.problem };
-      continue;
-    }
 
     // The table as it should load at boot: the definition, or for elements the table as it is now.
     const listed = table.action === 'elements' ? (live === undefined ? table.before : tableText(live, family, name)) : table.after;
     const after = listed === undefined ? undefined : normalizedTable(listed);
+    // Only networks of countries change, which the table's file does not hold.
+    if (table.action === 'replace' && table.before !== undefined && normalizedTable(table.before) === after) continue;
+    if (site.problem !== undefined) {
+      entry.problem = { code: 'persistence-unavailable', detail: site.problem };
+      continue;
+    }
 
     if (site.file === undefined || site.statement === undefined) {
       if (after === undefined) continue;
@@ -429,7 +446,35 @@ async function planTables(target: PersistTarget, config: BootConfig, inputs: rea
       texts.set(path, whole);
     }
   }
-  return { tables, texts };
+  // The networks as they are live; before the change is, as its definitions have them.
+  const countrySets = planCountrySets(config, texts, live !== undefined ? [live] : [...inputs.flatMap(({ table }) => table.after ?? []), ...inputs.flatMap(({ table }) => table.before ?? [])]);
+  return { tables, texts, ...(countrySets !== undefined && { countrySets }) };
+}
+
+/**
+ * The file of the networks of the sets of countries the files declare once
+ * written as `texts` says, with its include at the end of the main file; or
+ * its removal with the last such set. A set `listings` do not show keeps
+ * what the file has.
+ */
+function planCountrySets(config: BootConfig, texts: Map<string, string | undefined>, listings: readonly string[]): PersistPlan['countrySets'] {
+  const old = config.files.get(COUNTRY_SETS_FILE)?.text;
+  const places = [...new Set([...config.files.keys(), ...texts.keys()])]
+    .filter((path) => path !== COUNTRY_SETS_FILE)
+    .flatMap((path) => countrySetsInFile((texts.has(path) ? texts.get(path) : config.files.get(path)?.text) ?? ''));
+  const text = places.length === 0 ? undefined : countrySetsFile(places, [...listings, ...(old === undefined ? [] : [old])]);
+  if (text === old) return undefined;
+  texts.set(COUNTRY_SETS_FILE, text);
+  const main = texts.has(config.main) ? texts.get(config.main)! : config.root.text;
+  const included = includesOf(main, parseNft(main)).some((include) => includePath(include.path) === COUNTRY_SETS_FILE);
+  const next =
+    text === undefined
+      ? withoutInclude(main, COUNTRY_SETS_FILE)
+      : included
+        ? main
+        : `${main.replace(/\n*$/, '')}\n\n# Added by hopdeck: the networks of the countries that rules name. It stays after the tables.\ninclude "${COUNTRY_SETS_FILE}"\n`;
+  if (next !== main) texts.set(config.main, next);
+  return { file: COUNTRY_SETS_FILE, how: text === undefined ? 'remove' : 'write', ...(next !== main && { include: { file: config.main, diff: reviewDiff(main, next) } }) };
 }
 
 /**
@@ -523,7 +568,7 @@ function withoutInclude(main: string, path: string): string {
   for (const line of lines) {
     const include = /^\s*include\s+"([^"]+)"\s*;?\s*$/.exec(line);
     if (include !== null && includePath(include[1]!) === path) {
-      if (kept.at(-1)?.startsWith('# Added by hopdeck: its GeoIP table,')) kept.pop();
+      if (kept.at(-1)?.startsWith('# Added by hopdeck: ')) kept.pop();
       if (kept.at(-1) === '') kept.pop();
       continue;
     }
@@ -644,8 +689,20 @@ async function writeFiles(target: PersistTarget, config: BootConfig, texts: Map<
     }
     throw error;
   }
+  // Files hopdeck makes of the countries' data, anew with each release, would push the copies of the others out.
+  if (changes.every(([path]) => generated(config, path))) {
+    if (done.some(({ backup }) => backup !== undefined)) await runAsRoot(target.access, ['rm', '-rf', '--', `${backupDirectory}/${stamp}`]).catch(() => undefined);
+    return { written, removed, backups: [] };
+  }
   await runAsRoot(target.access, ['sh', '-c', `cd "$1" 2>/dev/null && ls -1 | sort -r | tail -n +${BACKUPS_KEPT + 1} | while read -r d; do rm -rf -- "$d"; done`, 'sh', backupDirectory]).catch(() => undefined);
   return { written, removed, backups: done.flatMap(({ backup }) => (backup === undefined ? [] : [backup])) };
+}
+
+/** Whether a file holds only what hopdeck makes of the countries' data: the networks of sets, or GeoIP's table. */
+function generated(config: BootConfig, path: string): boolean {
+  if (path === COUNTRY_SETS_FILE) return true;
+  const file = config.files.get(path);
+  return file !== undefined && path !== config.main && file.statements.length > 0 && file.statements.every((statement) => tableOf(file.text, statement)?.name === GEOIP_TABLE);
 }
 
 /** Writes content over an existing file through a checked copy, keeping the file's mode, owner and label. */
@@ -693,7 +750,10 @@ export async function persistenceStatus(target: PersistTarget): Promise<Persiste
       tables.push({ family, name, ...at, state: 'unclear', detail: `nft could not load the table as the file defines it: ${copy!.error}` });
       continue;
     }
-    const same = copy!.shape === tableShape(json, family, name) && ownLinesMatch(site.file.text, site.statement, text, family, name);
+    // The networks of its sets of countries, where they have any, have to be in hopdeck's file of them.
+    const networks = countrySetsInFile(config.files.get(COUNTRY_SETS_FILE)?.text ?? '');
+    const filled = countrySetsIn(text).every((set) => set.networks === 0 || networks.some((place) => place.family === family && place.table === name && place.name === set.name));
+    const same = filled && copy!.shape === tableShape(json, family, name) && ownLinesMatch(site.file.text, site.statement, text, family, name);
     tables.push({ family, name, ...at, state: same ? 'saved' : 'differs' });
   }
   return { ...base, newTables: where.kind === 'directory' ? { kind: 'directory', directory: where.directory } : { kind: 'main' }, tables };

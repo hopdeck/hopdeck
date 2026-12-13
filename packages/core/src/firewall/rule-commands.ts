@@ -2,10 +2,11 @@
 // Copyright (C) 2026 Mateusz T (Tenir)
 
 import { diffLines } from '../diff.ts';
+import { countrySetCommands, isCountrySet } from '../geoip/country-sets.ts';
 import { nftName } from './changes.ts';
 import { normalizedTable } from './history.ts';
 import type { Family } from './nft-json.ts';
-import { chains, definitionTable, editableTable, renderTable, type EditableTable } from './table-edit.ts';
+import { chains, definitionTable, editableTable, renderTable, type EditableBlock, type EditableTable, type TablePart } from './table-edit.ts';
 
 /** A table change made rule by rule: nft commands, and how many rules each kind touches. */
 export interface RuleCommands {
@@ -15,6 +16,8 @@ export interface RuleCommands {
   removed: number;
   /** Rules changed where they stand, keeping their handle. */
   replaced: number;
+  /** Sets of countries added, filled anew or deleted. */
+  countrySets?: number;
 }
 
 /**
@@ -22,6 +25,8 @@ export interface RuleCommands {
  * that differ: `replace rule` where a rule changed in its place, `delete rule`,
  * and `insert rule` before the next unchanged rule (`add rule` at the end).
  * Rules left alone keep their handles, counters and the state of their limits.
+ * Sets of countries, which hopdeck makes for rules, come and go with them and
+ * are filled anew in place.
  *
  * `annotated` is the table as `nft -a list` prints it, with handles. Undefined
  * when anything but rules differs (chains, their type or policy, sets, maps,
@@ -40,7 +45,8 @@ export function ruleCommands(family: Family, name: string, annotated: string, de
 
   const table = `${family} ${nftName(name)}`;
   const result: RuleCommands = { script: '', added: 0, removed: 0, replaced: 0 };
-  const lines: string[] = [];
+  const sets = countrySetCommands(family, name, countrySets(before), countrySets(after));
+  const lines: string[] = [...sets.first];
   const afterChains = chains(after);
   for (const [index, chain] of chains(before).entries()) {
     const old = chain.rules;
@@ -84,15 +90,25 @@ export function ruleCommands(family: Family, name: string, annotated: string, de
     }
     flush(undefined);
   }
+  lines.push(...sets.last);
+  if (sets.changed > 0) result.countrySets = sets.changed;
   result.script = lines.length === 0 ? '' : `${lines.join('\n')}\n`;
   return result;
 }
 
-/** The table without its rules, and without what changes on its own. */
+const ofCountries = (part: TablePart): part is { kind: 'block'; block: EditableBlock } => part.kind === 'block' && part.block.kind === 'set' && isCountrySet(part.block.name, part.block.lines);
+
+function countrySets(table: EditableTable): EditableBlock[] {
+  return table.parts.filter(ofCountries).map((part) => part.block);
+}
+
+/** The table without its rules and its sets of countries, the empty lines between blocks, and what changes on its own. */
 function skeleton(table: EditableTable): string {
   const bare: EditableTable = {
     ...table,
-    parts: table.parts.map((part) => (part.kind === 'chain' ? { kind: 'chain', chain: { ...part.chain, rules: [] } } : part)),
+    parts: table.parts
+      .filter((part) => !ofCountries(part) && !(part.kind === 'line' && part.text.trim() === ''))
+      .map((part) => (part.kind === 'chain' ? { kind: 'chain', chain: { ...part.chain, rules: [] } } : part)),
   };
   return normalizedTable(renderTable(bare));
 }

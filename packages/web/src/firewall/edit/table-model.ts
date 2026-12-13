@@ -4,13 +4,18 @@
 import {
   chainKey,
   chainPolicy,
+  countrySetBlock,
+  countrySetsIn,
+  countrySetsNamed,
   editableTable,
   emptyRule,
+  isCountrySet,
   newChain,
   newTable,
   renderRule,
   renderTable,
   ruleForm,
+  withoutCountryElements,
   withPolicy,
   withVariables,
   type BaseChainSpec,
@@ -52,6 +57,8 @@ export interface SetState {
   isNew: boolean;
   /** Changed in the editor. */
   edited?: boolean;
+  /** Of a set of countries on the host: how many networks it holds. hopdeck fills it; the block here only declares it. */
+  networks?: number;
 }
 
 /** What the editor starts from: the table on the host, or a new one. */
@@ -81,17 +88,30 @@ export const newRowKey = () => `new-${(nextKey += 1)}`;
 
 /** The table as the host has it now; undefined when nft's listing lacks it. */
 export function liveSource(model: RulesetModel, node: TableNode, file?: TableFileSource): EditorSource | undefined {
-  const listed = editableTable(model.text, node.table.family, node.table.name);
-  if (listed === undefined) return undefined;
+  const whole = editableTable(model.text, node.table.family, node.table.name);
+  if (whole === undefined) return undefined;
+  // Sets of countries are declared only: hopdeck alone fills them, and their networks would be most of the text.
+  const networks = new Map<string, number>();
+  const listed: EditableTable = {
+    ...whole,
+    parts: whole.parts.map((part) => {
+      if (part.kind !== 'block' || part.block.kind !== 'set' || !isCountrySet(part.block.name, part.block.lines)) return part;
+      const text = part.block.lines.join('\n');
+      networks.set(part.block.name, countrySetsIn(text)[0]?.networks ?? 0);
+      return { kind: 'block', block: { ...part.block, lines: withoutCountryElements(text).split('\n') } };
+    }),
+  };
   // The rules as the file writes them, with its variables, where the file is the live table rule for rule.
   const table = file?.rules === undefined ? listed : withFileRules(listed, file.rules);
   const rules = node.chains.flatMap((chain) => chain.rules);
   return {
     table,
     chains: initialChains(table, node, model, listed, file?.variables ?? []),
-    sets: table.parts.flatMap((part) =>
-      part.kind === 'block' && (part.block.kind === 'set' || part.block.kind === 'map') ? [{ block: part.block, isNew: false }] : [],
-    ),
+    sets: table.parts.flatMap((part): SetState[] => {
+      if (part.kind !== 'block' || (part.block.kind !== 'set' && part.block.kind !== 'map')) return [];
+      const held = networks.get(part.block.name);
+      return [{ block: part.block, isNew: false, ...(held !== undefined && { networks: held }) }];
+    }),
     original: renderTable(table),
     creating: false,
     counters: node.objects.filter((object) => object.kind === 'counter').map((object) => object.object.name),
@@ -196,6 +216,26 @@ export function initialChains(table: EditableTable, node: TableNode, model: Rule
   });
 }
 
+/** Whether hopdeck makes the set from countries that rules name. */
+export function ofCountries({ block }: SetState): boolean {
+  return block.kind === 'set' && isCountrySet(block.name, block.lines);
+}
+
+/**
+ * The sets with those of countries as the rules now name them: declared for
+ * a rule that names one the table lacks, gone with the last rule that did.
+ * One no rule named when the editor opened (`start`) stays, as it was not
+ * the editor that left it alone.
+ */
+export function withCountrySets(sets: readonly SetState[], chains: readonly ChainState[], start: readonly ChainState[]): SetState[] {
+  const named = (states: readonly ChainState[]) => new Set(states.flatMap((state) => state.rows.flatMap((row) => countrySetsNamed(row.text))));
+  const now = named(chains);
+  const before = named(start);
+  const kept = sets.filter((state) => !ofCountries(state) || now.has(state.block.name) || (!state.isNew && !before.has(state.block.name)));
+  const missing = [...now].filter((name) => !kept.some((state) => state.block.name === name));
+  return [...kept, ...missing.map((name) => ({ block: countrySetBlock(name), isNew: true }))];
+}
+
 /**
  * The definition the chains and sets describe, and the line of each rule in it
  * (1-based). Chains and sets missing from the lists were deleted; new sets go
@@ -231,9 +271,11 @@ export function definitionOf(table: EditableTable, chains: ChainState[], sets: S
     }
     if (added.length > 0 && chainFollows) output.push('');
   };
+  let skipEmpty = false;
   const skip = () => {
-    // A deleted block takes the empty line before it along.
+    // A deleted block takes the empty line before it along; the first one, the line after it.
     if (output.at(-1) === '') output.pop();
+    else skipEmpty = true;
   };
 
   const closing = table.parts.length - 1;
@@ -247,6 +289,12 @@ export function definitionOf(table: EditableTable, chains: ChainState[], sets: S
         write(state);
       }
     }
+    const empty = part.kind === 'line' && part.text.trim() === '';
+    if (empty && skipEmpty) {
+      skipEmpty = false;
+      return;
+    }
+    skipEmpty = false;
     if (part.kind === 'line') {
       output.push(part.text);
     } else if (part.kind === 'block') {

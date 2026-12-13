@@ -37,6 +37,7 @@ const HOST_ERROR_CODES = {
   'login-password-rejected': true,
   'password-login-disabled': true,
   'key-exists': true,
+  'geoip-fetch-failed': true,
   'uci-failed': true,
   'uci-apply-pending': true,
 } satisfies Record<HostErrorCode, true>;

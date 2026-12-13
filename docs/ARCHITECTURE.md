@@ -909,7 +909,50 @@ hopdeck turns into a table of its own.
     flash), and the tab owns them. The panel refreshes OpenWrt hosts as any
     other; there is no timer on the router. Tested in the OpenWrt container
     and on the OpenWrt 24.10 and 25.12 VMs, with 20,000 networks on 128 MB.
-- Not yet: countries as a match in the rule editor.
+- **Countries in rules** (2026-12-13, [`core/geoip/country-sets.ts`](../packages/core/src/geoip/country-sets.ts)):
+  a rule of any table matches countries as `ip saddr != @geo_de_pl_v4`, a
+  named interval set in the rule's own table, picked in the rule dialog in
+  place of an address.
+  - The set's name says which countries it holds (sorted codes, at most 80:
+    nft's names end at 255 characters; "all but" is the match negated). It
+    is hopdeck's only with the comment `managed by hopdeck: GeoIP` as well;
+    any other set of such a name is left alone. The editor declares a set
+    when a rule names it and drops it with the last rule that did.
+  - Only the server fills them. The editor, the definitions it sends, the
+    configuration files and the history have the declaration without
+    elements. On a deployment, sets the host has keep their networks, and
+    new ones take them from the panel's data, from the source the host's
+    GeoIP uses, and the review counts them. They come, go and are refilled
+    in place, as rules do (`add set` with its elements, `flush set` and
+    `add element`, `delete set` after the rules). These are single
+    commands, not a table block: nft 0.9.8 crashes on commands that follow
+    a table block in one file.
+  - For boot, the networks are in `/etc/hopdeck/geoip/sets.nft`, which the
+    main configuration includes at its end. It defines each table again
+    with only these sets, and nft adds them to the table whichever file
+    comes first (tested from 0.9.8 to 1.1.5). The table's own file changes
+    only with its rules, and a refresh writes this one file, without a
+    dated copy. It goes, with its include, with the last such set.
+    nft 1.0.6 (Debian 12) sends elements added to a set declared earlier
+    in the same file twice, so in an unprivileged container, whose netlink
+    buffer cannot grow, about 2,500 ranges fit at boot rather than 5,000;
+    beyond that `nft -c` refuses the files, which stay as they were, and
+    the change is live but not saved, as hopdeck says. Including the
+    networks before the tables would avoid it, but a `flush ruleset` or
+    `delete table` in the user's files would then empty the sets.
+  - They are refreshed with the policies, by hand, by the panel or by the
+    host's timer, and `geoip.json` notes the release each was made from
+    (`sets`). A refresh changes no rule, so it makes no history version.
+    The timer skips a set that is gone. Sets in tables hopdeck may not
+    change are left as they are, and the tab says so.
+  - A rule matches one IP version. In inet, bridge and netdev tables the
+    dialog offers the same rule for the other version, unless something
+    else in the rule is of one version only, and changes the two together.
+  - Private networks are in no country, so "all but" matches them too; the
+    dialog says so. Only the policies' table lets them pass first.
+  - Not on OpenWrt: its traffic rules have no country match yet; GeoIP
+    policies there cover zones and ports. Tested in the containers, not yet
+    on the VMs.
 
 ## OpenWrt through UCI
 

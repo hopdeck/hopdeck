@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import type { Family } from '@hopdeck/core';
+import { COUNTRY_SET_COMMENT, type Family } from '@hopdeck/core';
 import { useEffect, useState } from 'react';
 import { Callout } from '../../components/Callout.tsx';
 import { AlertIcon, InfoIcon } from '../../components/icons.tsx';
@@ -12,7 +12,7 @@ import { CodeEditor } from './CodeEditor.tsx';
 import styles from './Editor.module.css';
 import { definitionErrorLines } from './nft-errors.ts';
 import { Variables } from './RuleDialog.tsx';
-import { definitionOf, type ChainState, type EditorSource, type SetState } from './table-model.ts';
+import { definitionOf, withCountrySets, type ChainState, type EditorSource, type SetState } from './table-model.ts';
 import { VisualEditor } from './VisualEditor.tsx';
 
 export type EditorMode = 'visual' | 'text';
@@ -32,6 +32,7 @@ export interface EditorDraft {
 }
 
 interface TableEditorProps {
+  hostId: string;
   family: Family;
   name: string;
   /** undefined: nft's listing has no such table. */
@@ -48,13 +49,15 @@ interface TableEditorProps {
 }
 
 /** Edits one table visually or as text; both produce a definition for review. */
-export function TableEditor({ family, name, source, initialMode, draft, onDraft, problem, changedOnHost = false, onReview, onClose }: TableEditorProps) {
+export function TableEditor({ hostId, family, name, source, initialMode, draft, onDraft, problem, changedOnHost = false, onReview, onClose }: TableEditorProps) {
   const { t, locale } = useI18n();
   const [chains, setChains] = useState<ChainState[]>(() => draft?.chains ?? source?.chains ?? []);
   const [sets, setSets] = useState<SetState[]>(() => draft?.sets ?? source?.sets ?? []);
   const [mode, setMode] = useState<EditorMode>(draft?.mode ?? initialMode);
   const [text, setText] = useState(() => draft?.text ?? (source === undefined ? '' : definitionOf(source.table, source.chains, source.sets).text));
-  const changed = source !== undefined && (source.creating || (mode === 'visual' ? definitionOf(source.table, chains, sets).text : text) !== source.original);
+  // The sets of countries follow the rules that name them.
+  const allSets = source === undefined ? sets : withCountrySets(sets, chains, source.chains);
+  const changed = source !== undefined && (source.creating || (mode === 'visual' ? definitionOf(source.table, chains, allSets).text : text) !== source.original);
 
   useEffect(() => onDraft({ mode, chains, sets, text }), [mode, chains, sets, text]);
 
@@ -70,7 +73,7 @@ export function TableEditor({ family, name, source, initialMode, draft, onDraft,
     return <Callout tone="danger" icon={<AlertIcon />} title={t('editor.notFound', { table: `${family} ${name}` })} />;
   }
 
-  const visual = definitionOf(source.table, chains, sets);
+  const visual = definitionOf(source.table, chains, allSets);
   const definition = mode === 'visual' ? visual.text : text;
   // Text edits cannot be turned back into the visual model, which follows the live table.
   const textDiverged = mode === 'text' && text !== visual.text;
@@ -125,10 +128,11 @@ export function TableEditor({ family, name, source, initialMode, draft, onDraft,
 
       {mode === 'visual' ? (
         <VisualEditor
+          hostId={hostId}
           family={family}
           table={name}
           chains={chains}
-          sets={sets}
+          sets={allSets}
           counters={source.counters}
           counterOf={counterOf}
           errorRows={errorRows}
@@ -138,7 +142,10 @@ export function TableEditor({ family, name, source, initialMode, draft, onDraft,
         />
       ) : (
         <>
-          <p className={styles.note}>{t('editor.textNote')}</p>
+          <p className={styles.note}>
+            {t('editor.textNote')}
+            {text.includes(COUNTRY_SET_COMMENT) && ` ${t('editor.countrySetsText')}`}
+          </p>
           {(source.file?.variables.length ?? 0) > 0 && <Variables variables={source.file!.variables} />}
           <CodeEditor value={text} onChange={setText} errorLines={errorLines} label={t('editor.textLabel', { table: `${family} ${name}` })} />
         </>

@@ -36,11 +36,12 @@ export function diffLines(before: string, after: string): DiffLine[] {
  * Text for a review diff: an element list of more than `limit` items is
  * shown as how many it has, so that a set of thousands of ranges (GeoIP's)
  * makes one line of the diff, not thousands. Element lists hold no braces.
+ * So are the elements a command adds.
  */
 export function withElementsCounted(text: string, limit = 100): string {
-  return text.replace(/elements = \{([^{}]*)\}/g, (whole, inner: string) => {
+  return text.replace(/(elements = |add element [^{}\n]*)\{([^{}]*)\}/g, (whole, head: string, inner: string) => {
     const count = inner.split(',').filter((item) => item.trim() !== '').length;
-    return count > limit ? `elements = { … ${count} elements … }` : whole;
+    return count > limit ? `${head}{ … ${count} elements … }` : whole;
   });
 }
 

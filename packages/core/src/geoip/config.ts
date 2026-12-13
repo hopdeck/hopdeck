@@ -4,6 +4,7 @@
 import { MANAGED_COMMENT } from '../firewall/changes.ts';
 import type { DeploymentView } from '../hosts.ts';
 import type { UciPlanView } from '../openwrt/uci.ts';
+import type { CountrySetRelease } from './country-sets.ts';
 import { inRanges, rangeBounds, type CountryRanges, type GeoSource } from './data.ts';
 
 /**
@@ -33,6 +34,8 @@ export interface GeoIpConfig {
   refresh: GeoRefresh;
   /** The release the host's table was made from, and when; written by hopdeck when it applies one. */
   applied?: { source: GeoSource; version: string; at: string };
+  /** The release each set of countries that rules name was made from; written by hopdeck as it fills them. */
+  sets?: CountrySetRelease[];
 }
 
 export type GeoRefresh = 'manual' | 'panel' | 'host';
@@ -86,6 +89,7 @@ export function parseGeoConfig(text: string | undefined): GeoIpConfig {
       exceptions: Array.isArray(data.exceptions) ? data.exceptions : [],
       refresh: GEO_REFRESH.includes(data.refresh as GeoRefresh) ? data.refresh! : 'manual',
       ...(data.applied !== undefined && typeof data.applied.version === 'string' && { applied: data.applied }),
+      ...(Array.isArray(data.sets) && { sets: data.sets.filter((set) => typeof set?.name === 'string' && typeof set.table === 'string' && typeof set.version === 'string') }),
     };
   } catch {
     return emptyGeoConfig();

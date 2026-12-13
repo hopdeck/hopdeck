@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Mateusz T (Tenir)
 
-import type { DeploymentView, PersistChoices, PersistPlanTable, TableChange } from '@hopdeck/core';
+import { withElementsCounted, type DeploymentView, type PersistChoices, type PersistPlan, type PersistPlanTable, type TableChange } from '@hopdeck/core';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../../api.ts';
 import { Callout } from '../../components/Callout.tsx';
@@ -177,6 +177,16 @@ export function DeploymentDialog({ hostId, hostName, changes, restoredFrom, prep
                   ))}
               </section>
             ))}
+            {view.countrySets !== undefined && (
+              <p className={styles.method}>
+                {t('deploy.countrySets', {
+                  sets: view.countrySets.sets.map((set) => set.name).join(', '),
+                  source: t(`geoip.source.${view.countrySets.source}`),
+                  version: view.countrySets.version,
+                })}
+              </p>
+            )}
+            {deciding && view.persist?.countrySets !== undefined && <SavingCountrySets plan={view.persist.countrySets} />}
             {deciding && view.persist?.problem !== undefined && (
               <Callout tone="warn" icon={<AlertIcon />} title={t('deploy.saving.unavailable')}>
                 <pre className="details">{view.persist.problem.detail}</pre>
@@ -321,6 +331,23 @@ function Saving({ table, choice, onChoice }: { table: PersistPlanTable; choice: 
   );
 }
 
+/** The file of the networks of the countries that rules name, and its line in the main configuration. */
+function SavingCountrySets({ plan }: { plan: NonNullable<PersistPlan['countrySets']> }) {
+  const { t } = useI18n();
+  const { file, how, include } = plan;
+  return (
+    <>
+      <p className={styles.method}>{t(how === 'write' ? 'deploy.saving.countrySets' : 'deploy.saving.countrySetsRemoved', { file })}</p>
+      {include !== undefined && (
+        <details className={styles.commands}>
+          <summary>{t(how === 'remove' ? 'deploy.saving.includeRemoved' : 'deploy.saving.include', { file: include.file, included: file })}</summary>
+          <DiffView diff={include.diff} />
+        </details>
+      )}
+    </>
+  );
+}
+
 const HOW: Record<Exclude<PersistPlanTable['how'], 'none'>, MessageKey> = {
   'in-place': 'deploy.saving.inPlace',
   whole: 'deploy.saving.wholeWritten',
@@ -364,11 +391,12 @@ function Persisted({ result }: { result: NonNullable<DeploymentView['persisted']
 /** A table changed rule by rule: what changes, and the commands that do it. */
 function InPlace({ table }: { table: DeploymentView['tables'][number] }) {
   const { t } = useI18n();
-  const { added, removed, replaced } = table.inPlace!;
+  const { added, removed, replaced, countrySets = 0 } = table.inPlace!;
   const changes = [
     ...(added > 0 ? [t('deploy.inPlace.added', { count: added })] : []),
     ...(replaced > 0 ? [t('deploy.inPlace.replaced', { count: replaced })] : []),
     ...(removed > 0 ? [t('deploy.inPlace.removed', { count: removed })] : []),
+    ...(countrySets > 0 ? [t('deploy.inPlace.countrySets', { count: countrySets })] : []),
   ];
   if (changes.length === 0) return <p className={styles.method}>{t('deploy.inPlace.nothing')}</p>;
   return (
@@ -376,7 +404,7 @@ function InPlace({ table }: { table: DeploymentView['tables'][number] }) {
       <p className={styles.method}>{t('deploy.inPlace', { changes: changes.join(', ') })}</p>
       <details className={styles.commands}>
         <summary>{t('deploy.commands')}</summary>
-        <NftCode text={table.script.trimEnd()} block />
+        <NftCode text={withElementsCounted(table.script.trimEnd())} block />
       </details>
     </>
   );

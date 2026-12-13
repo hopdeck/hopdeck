@@ -16,6 +16,17 @@
   the policies are kept on the host. The table has a file of its own, which
   the configuration includes. The review warns when a policy would drop
   hopdeck's own SSH connection.
+- Countries in ordinary rules: the rule editor matches the source or
+  destination address by country, picked from a list, or everything but
+  those countries, and offers the same rule for the other IP version.
+  hopdeck makes a set of the countries in the rule's table, fills it, shows
+  the countries instead of the set in the rules, and takes the set away
+  with the last rule that names it. The networks are kept for boot in a
+  file of their own, `/etc/hopdeck/geoip/sets.nft`, so the files you wrote
+  only declare the sets. They are refreshed as the GeoIP tab says, which
+  lists them with their release. Not for OpenWrt's traffic rules yet.
+- Rules dragged into another order within their chain in the rule editor,
+  by the handle beside their number. The arrows stay.
 - GeoIP refreshes itself, as chosen per host: by the panel, which every
   hour applies a newer release as any change, with the rollback, and keeps
   it, leaving what needs a person (a policy that would cut its own
@@ -41,6 +52,8 @@
   files the upgrade had not kept.
 - OpenWrt: the nftables files tab no longer says fw4 runs no script
   includes; it runs them after each start and reload.
+- OpenWrt: a rule dropped on the lower half of its own row stays where it
+  is. It moved down by one.
 
 ## 0.5.0 (2026-12-05)
 

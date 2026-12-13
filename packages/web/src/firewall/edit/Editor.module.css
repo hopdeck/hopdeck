@@ -484,6 +484,16 @@
   min-width: 0;
 }
 
+/* The countries of an address field, in place of its text. */
+.countries {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
 /* A list field: one line, or unfolded to its whole value. */
 .listInput {
   display: flex;
@@ -525,12 +535,19 @@
 }
 
 /* Next to an unfolded field, the label and the checkboxes stay on its first line. */
-.field:has(.listOpen) {
+.field:has(.listOpen),
+.field:has(.countryPicker) {
   align-items: start;
 }
 
-.field:has(.listOpen) > .fieldLabel {
+.field:has(.listOpen) > .fieldLabel,
+.field:has(.countryPicker) > .fieldLabel {
   padding-top: 5px;
+}
+
+.countryPicker {
+  display: grid;
+  gap: 6px;
 }
 
 .inline:has(.listOpen) {

@@ -6,11 +6,13 @@ import { Fragment, type ReactNode } from 'react';
 import { Clamp } from '../../components/Clamp.tsx';
 import { ColumnHeader, Fit } from '../../components/ColumnHeader.tsx';
 import { useColumnWidths } from '../../components/column-widths.ts';
+import { useRowDrag } from '../../components/useRowDrag.tsx';
+import { countryName } from '../../geoip/countries.ts';
 import { useI18n } from '../../i18n/I18nProvider.tsx';
 import type { MessageKey } from '../../i18n/locales.ts';
 import { NftCode } from '../ruleset/NftCode.tsx';
 import styles from './Editor.module.css';
-import { ruleColumns, type RuleColumns } from './rule-summary.ts';
+import { addressCountries, ruleColumns, type RuleColumns } from './rule-summary.ts';
 
 /** One rule of the grid. */
 export interface GridRow {
@@ -33,11 +35,15 @@ interface RuleGridProps {
   rows: readonly GridRow[];
   /** Buttons at the end of each row, for editing. */
   actions?: (index: number) => ReactNode;
+  /** Rows can be dragged into another order: where one was, and where it goes. */
+  onMove?: (from: number, to: number) => void;
   /** A double click on a row. */
   onOpen?: (index: number) => void;
   /** Live data is on: keep a column for traffic, even while there is none. */
   showRates?: boolean;
   showHandles?: boolean;
+  /** The table's sets that hopdeck makes of countries, by name. */
+  countrySets?: ReadonlySet<string> | undefined;
 }
 
 type Column = Exclude<keyof RuleColumns, 'action' | 'actionTone'> | 'comment';
@@ -64,9 +70,10 @@ type Cells = RuleColumns & { comment: string };
 const WIDTHS_KEY = 'hopdeck.ruleColumns';
 
 /** The rules of a chain as a table: what each rule matches, column by column, and what it does. */
-export function RuleGrid({ rows, actions, onOpen, showRates = false, showHandles = false }: RuleGridProps) {
-  const { t } = useI18n();
+export function RuleGrid({ rows, actions, onMove, onOpen, showRates = false, showHandles = false, countrySets }: RuleGridProps) {
+  const { t, locale } = useI18n();
   const [widths, setWidth] = useColumnWidths(WIDTHS_KEY);
+  const drag = useRowDrag((from, to) => onMove?.(from, to));
   const header = (id: string, label: string, className?: string) => (
     <ColumnHeader
       key={id}
@@ -79,10 +86,15 @@ export function RuleGrid({ rows, actions, onOpen, showRates = false, showHandles
     </ColumnHeader>
   );
   const sized = (id: string, className: string) => (widths[id] === undefined ? className : `${className} ${styles.sized}`);
-  const cells = rows.map((row): Cells | undefined => row.form && { ...ruleColumns(row.form), comment: row.form.comment ?? '' });
+  const cells = rows.map((row): Cells | undefined => row.form && { ...ruleColumns(row.form, countrySets), comment: row.form.comment ?? '' });
   const columns = COLUMNS.filter((column) => cells.some((cell) => cell !== undefined && cell[column.id] !== ''));
   const showCounters = rows.some((row) => row.counter !== undefined);
   const shown = ['action', ...columns.map((column) => column.id), ...(showRates ? ['rate'] : []), ...(showCounters ? ['counter'] : []), ...(showHandles ? ['handle'] : [])];
+  /** The names of the countries a cell shows by their codes. */
+  const names = (row: GridRow, column: Column) => {
+    const match = column === 'source' ? row.form?.srcAddress : column === 'destination' ? row.form?.dstAddress : undefined;
+    return addressCountries(match, countrySets)?.countries.map((cc) => countryName(locale, cc)).join(', ');
+  };
   // Space left over would otherwise widen the columns the viewer sized.
   const natural = shown.every((id) => widths[id] !== undefined);
 
@@ -117,8 +129,17 @@ export function RuleGrid({ rows, actions, onOpen, showRates = false, showHandles
                     ? styles.rowBusy
                     : undefined;
             return (
-              <tr key={row.key} data-row={row.key} className={state} onDoubleClick={onOpen && (() => onOpen(index))}>
-                <td className={styles.index}>{index + 1}</td>
+              <tr
+                key={row.key}
+                data-row={row.key}
+                className={[state, onMove && drag.rowClass(index)].filter(Boolean).join(' ')}
+                onDoubleClick={onOpen && (() => onOpen(index))}
+                {...(onMove !== undefined && drag.rowEvents(index))}
+              >
+                <td className={styles.index}>
+                  {onMove !== undefined && rows.length > 1 && <>{drag.handle(index)} </>}
+                  {index + 1}
+                </td>
                 {cell === undefined ? (
                   <td colSpan={1 + columns.length} className={styles.textRule}>
                     <span className={styles.textBadge} title={t('editor.textRuleTitle')}>
@@ -138,6 +159,7 @@ export function RuleGrid({ rows, actions, onOpen, showRates = false, showHandles
                     {columns.map((column) => (
                       <td
                         key={column.id}
+                        title={names(row, column.id)}
                         className={sized(column.id, column.id === 'comment' ? styles.comment! : `${styles.value}${column.mono ? ' mono' : ''}`)}
                       >
                         <Fit width={widths[column.id]}>
